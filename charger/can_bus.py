@@ -42,6 +42,37 @@ def decode_29bit_id(cid: int) -> Tuple[int, int, int, int]:
     return prio, pgn, dst, src
 
 
-# ZlgCanBus is implemented in Task 7.
+class CanError(RuntimeError):
+    """Raised when ZLG read/write returns an error code."""
+
+
 class ZlgCanBus:
-    pass  # filled in next task
+    """Thin wrapper around HDL_CAN.CANDev with a J1939-friendly API.
+
+    Single-thread use only: instantiated and used by ChargingWorker.
+    """
+
+    def __init__(self, dev: CANDev, channel: int = 0):
+        self._dev = dev
+        self._channel = channel
+
+    @property
+    def is_open(self) -> bool:
+        return bool(self._dev.isCanOpen)
+
+    def open(self) -> bool:
+        return bool(self._dev.open_device())
+
+    def close(self) -> None:
+        self._dev.close_device()
+
+    def send(self, can_id: int, data: bytes) -> None:
+        if not self.is_open:
+            raise CanError("send while CAN closed")
+        self._dev.send_data(self._channel, can_id, data)
+
+    def recv(self):
+        msgs, ret = self._dev.read_ch(self._channel)
+        if ret < 0:
+            raise CanError(f"VCI_Receive ret={ret}")
+        return [(int(m.can_id), bytes(m.data)) for m in msgs]
