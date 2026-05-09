@@ -29,6 +29,16 @@ class _OutgoingBam:
     next_send_at: float = 0.0
 
 
+@dataclass
+class _IncomingBam:
+    pgn: int
+    total_len: int
+    n_packets: int
+    expected_seq: int = 1
+    chunks: list = field(default_factory=list)
+    deadline: float = 0.0
+
+
 class J1939Transport:
     def __init__(self, send_can: SendCan, src: int, priority: int,
                  dt_interval_s: float, clock: Clock,
@@ -78,13 +88,17 @@ class J1939Transport:
         while self._tx_queue:
             bam = self._tx_queue[0]
             if now < bam.next_send_at:
-                return
+                break
             self._send_dt_packet(bam)
             sent_bytes = (bam.next_seq - 1) * 7
             if sent_bytes >= len(bam.payload):
                 self._tx_queue.popleft()
             else:
                 bam.next_send_at = now + self._dt_interval
+        # reap stale RX sessions
+        stale = [src for src, s in self._rx_state.items() if now > s.deadline]
+        for src in stale:
+            self._rx_state.pop(src, None)
 
     def _send_dt_packet(self, bam: _OutgoingBam) -> None:
         seq = bam.next_seq
@@ -95,7 +109,44 @@ class J1939Transport:
         self._send_can(dt_id, data)
         bam.next_seq += 1
 
-    # -- receive (filled in next task) -------------------------------------
+    # -- receive ------------------------------------------------------------
 
-    def on_can_frame(self, cid: int, data: bytes) -> Optional[Tuple[int, int, bytes]]:
-        return None
+    def on_can_frame(self, cid: int, data: bytes) -> None:
+        prio, pgn, dst, src = decode_29bit_id(cid)
+
+        # TP.CM (start of BAM session)
+        if pgn == PGN_TP_CM and len(data) >= 8 and data[0] == TP_CM_BAM:
+            total_len = data[1] | (data[2] << 8)
+            n_packets = data[3]
+            embedded_pgn = data[5] | (data[6] << 8) | (data[7] << 16)
+            self._rx_state[src] = _IncomingBam(
+                pgn=embedded_pgn,
+                total_len=total_len,
+                n_packets=n_packets,
+                deadline=self._clock() + self._rx_timeout,
+            )
+            return
+
+        # TP.DT (data fragment)
+        if pgn == PGN_TP_DT:
+            sess = self._rx_state.get(src)
+            if sess is None:
+                return                                  # stray DT, ignore
+            seq = data[0]
+            if seq != sess.expected_seq:
+                # out-of-order or duplicate -> abort session
+                self._rx_state.pop(src, None)
+                return
+            sess.chunks.append(bytes(data[1:8]))
+            sess.expected_seq += 1
+            sess.deadline = self._clock() + self._rx_timeout
+            if seq == sess.n_packets:
+                full = b"".join(sess.chunks)[: sess.total_len]
+                self._rx_state.pop(src, None)
+                if self._on_pgn_complete:
+                    self._on_pgn_complete(sess.pgn, src, full)
+            return
+
+        # Single-frame PGN: hand straight to callback (>0 payload, <=8 bytes)
+        if self._on_pgn_complete:
+            self._on_pgn_complete(pgn, src, bytes(data))
