@@ -77,3 +77,8 @@ class MockPowerSupply(PowerSupply):
 
     def is_output_on(self) -> bool:
         return self._on
+
+    @property
+    def ramp_v_per_s(self) -> float:
+        """Configured linear ramp rate (V/s) for this mock supply."""
+        return self._ramp

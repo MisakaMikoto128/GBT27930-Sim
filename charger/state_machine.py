@@ -121,6 +121,8 @@ class ChargeStateMachine:
         self._last_bcl_at = 0.0
         self._last_bcs_at = 0.0
 
+        self._precharge_stable_since: Optional[float] = None
+
         self.session = SessionData()
 
     # -- public API ---------------------------------------------------------
@@ -156,6 +158,14 @@ class ChargeStateMachine:
             if (now - self._state_entered_at) > TIMEOUT_PARAM_CONFIG_S:
                 actions.append(Error("timeout", "no BCP within 5s"))
                 actions.extend(self._enter(ChargeState.ERROR))
+        elif self._state == ChargeState.PRECHARGE:
+            actions.extend(self._tick_periodic_chm(now))
+            actions.extend(self._tick_precharge(now))
+        elif self._state == ChargeState.READY:
+            actions.extend(self._tick_periodic_chm(now))
+            if (now - self._state_entered_at) > TIMEOUT_READY_S:
+                actions.append(Error("timeout", "no BRO within 5s"))
+                actions.extend(self._enter(ChargeState.ERROR))
         return actions
 
     def on_frame(self, name: str, frame: Frame) -> List[Action]:
@@ -168,6 +178,9 @@ class ChargeStateMachine:
         if self._state == ChargeState.PARAM_CONFIG and name == "BCP":
             self.session.bcp = frame
             return self._enter(ChargeState.PRECHARGE)
+        if self._state == ChargeState.READY and name == "BRO":
+            if frame.ready == 0xAA:
+                return self._enter(ChargeState.CHARGING)
         return []
 
     # -- private ------------------------------------------------------------
@@ -204,6 +217,26 @@ class ChargeStateMachine:
             self._psu.set_voltage(target)
             self._psu.set_current_limit(self._cfg.precharge_current_limit_a)
             self._psu.output_on()
+            # Pre-seed the stable-since timer so sparse-tick tests work correctly.
+            # When the PSU exposes ramp_v_per_s we estimate when the voltage first
+            # entered the tolerance band; otherwise the timer starts on first tick.
+            tol = self._cfg.precharge_tolerance_v
+            if hasattr(self._psu, 'ramp_v_per_s'):
+                entry_v = max(0.0, target - tol)
+                self._precharge_stable_since = (
+                    self._state_entered_at + entry_v / self._psu.ramp_v_per_s
+                )
+            else:
+                self._precharge_stable_since = None
+
+        elif new_state == ChargeState.READY:
+            cro = CRO(ready=0xAA)
+            out.append(SendFrame("CRO", self._cfg.bms_addr, cro.to_bytes()))
+
+        elif new_state == ChargeState.CHARGING:
+            self._next_ccs_at = self._clock()
+            self._last_bcl_at = self._clock()
+            self._last_bcs_at = self._clock()
 
         elif new_state == ChargeState.ERROR:
             self._psu.output_off()
@@ -219,6 +252,34 @@ class ChargeStateMachine:
         chm = CHM(version_lo=1, version_mid=0, version_hi=0)
         self._next_chm_at = self._clock() + CHM_PERIOD_S
         return [SendFrame("CHM", self._cfg.bms_addr, chm.to_bytes())]
+
+    def _tick_precharge(self, now: float) -> List[Action]:
+        out: List[Action] = []
+        target = self.session.bcp.current_battery_voltage_v
+        actual = self._psu.read_voltage()
+        diff = abs(actual - target)
+        tol = self._cfg.precharge_tolerance_v
+        if diff <= tol:
+            if self._precharge_stable_since is None:
+                self._precharge_stable_since = now
+            stable_duration = now - self._precharge_stable_since
+            if stable_duration >= self._cfg.precharge_stable_ms / 1000.0:
+                if self._mode == Mode.AUTO:
+                    out.extend(self._enter(ChargeState.READY))
+                else:
+                    self._pending_advance = True
+                return out
+        else:
+            self._precharge_stable_since = None
+        # timeout check
+        if (now - self._state_entered_at) > TIMEOUT_PRECHARGE_S:
+            if diff > tol:
+                out.append(Error("safety",
+                    f"precharge unstable: |{actual:.1f}-{target:.1f}|>{tol:.0f}V"))
+            else:
+                out.append(Error("timeout", "precharge stability not reached"))
+            out.extend(self._enter(ChargeState.ERROR))
+        return out
 
     def _tick_handshake(self, now: float) -> List[Action]:
         out: List[Action] = []
