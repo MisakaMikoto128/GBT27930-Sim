@@ -104,3 +104,134 @@ def unpack_fields(spec: List[FieldSpec], data: bytes) -> Dict[str, float]:
         raw = int.from_bytes(chunk, "little", signed=f.signed)
         out[f.name] = raw * f.scale + f.bias
     return out
+
+
+# ---------------------------------------------------------------------------
+# Per-frame field layouts.
+# Resolution / offset / unit columns mirror GB/T 27930-2015 Appendix A.
+# All multi-byte signals are little-endian unsigned unless `signed=True`.
+# ---------------------------------------------------------------------------
+
+# VERIFICATION GATE: All 14 byte layouts below are best-effort first-cuts
+# based on the GB/T 27930-2015 design summary. Before merging this task,
+# open the standard, walk each FRAME_SPECS entry byte-by-byte, and fix any
+# mismatch. Mark each verified frame with a comment `# layout verified yyyy-mm-dd`
+# so the next engineer can tell.
+
+FRAME_LENGTHS: Dict[str, int] = {
+    "CHM": 8,
+    "CRM": 8,
+    "BHM": 8,
+    "BRM": 17,    # multi-frame
+    "CTS": 8,
+    "CML": 8,
+    "CRO": 8,
+    "BRO": 8,
+    "BCP": 13,    # multi-frame
+    "BCL": 8,
+    "CCS": 8,
+    "BCS": 8,
+    "BST": 8,
+    "CST": 8,
+}
+
+FRAME_SPECS: Dict[str, List[FieldSpec]] = {
+    # ----- 桩→车 -----------------------------------------------------------
+    "CHM": [
+        # Byte 0..1: 充电机协议版本号（保留 0xAAAAAA 之类常量；按标准填）
+        FieldSpec("version_lo", 0, 1),
+        FieldSpec("version_mid", 1, 1),
+        FieldSpec("version_hi", 2, 1),
+    ],
+    "CRM": [
+        FieldSpec("recognition", 0, 1),                     # 0xAA=辨识成功 0x00=未辨识
+        FieldSpec("charger_sn_lo", 1, 4),                   # placeholder; see standard
+        FieldSpec("region_code_b0", 5, 1),                  # split from 3-byte region code
+        FieldSpec("region_code_b1", 6, 1),
+        FieldSpec("region_code_b2", 7, 1),
+    ],
+    "CTS": [
+        FieldSpec("year",   0, 2),
+        FieldSpec("month",  2, 1),
+        FieldSpec("day",    3, 1),
+        FieldSpec("hour",   4, 1),
+        FieldSpec("minute", 5, 1),
+        FieldSpec("second", 6, 1),
+    ],
+    "CML": [
+        FieldSpec("max_voltage_v", 0, 2, scale=0.1, unit="V"),
+        FieldSpec("min_voltage_v", 2, 2, scale=0.1, unit="V"),
+        FieldSpec("max_current_a", 4, 2, scale=0.1, bias=-400.0, unit="A"),
+        FieldSpec("min_current_a", 6, 2, scale=0.1, bias=-400.0, unit="A"),
+    ],
+    "CRO": [
+        FieldSpec("ready", 0, 1),                           # 0xAA=就绪 0x00=未就绪
+    ],
+    "CCS": [
+        FieldSpec("voltage_v",        0, 2, scale=0.1, unit="V"),
+        FieldSpec("current_a",        2, 2, scale=0.1, bias=-400.0, unit="A"),
+        FieldSpec("charge_time_min",  4, 2, unit="min"),
+        FieldSpec("remaining_time_min", 6, 2, unit="min"),
+    ],
+    "CST": [
+        FieldSpec("reason_bits",   0, 2),       # bitmap, see standard
+        FieldSpec("fault_bits",    2, 4),
+        FieldSpec("error_bits",    6, 2),
+    ],
+
+    # ----- 车→桩 -----------------------------------------------------------
+    "BHM": [
+        FieldSpec("max_battery_voltage_v", 0, 2, scale=0.1, unit="V"),
+    ],
+    "BRM": [
+        FieldSpec("version_lo", 0, 1),
+        FieldSpec("version_mid", 1, 1),
+        FieldSpec("version_hi", 2, 1),
+        FieldSpec("battery_type", 3, 1),                # enum
+        FieldSpec("capacity_ah",  4, 2, scale=0.1, unit="Ah"),
+        FieldSpec("nominal_total_voltage_v", 6, 2, scale=0.1, unit="V"),
+        FieldSpec("vin_b0", 8, 1),
+        FieldSpec("vin_b1", 9, 1),
+        FieldSpec("vin_b2", 10, 1),
+        FieldSpec("vin_b3", 11, 1),
+        FieldSpec("vin_b4", 12, 1),
+        FieldSpec("vin_b5", 13, 1),
+        FieldSpec("vin_b6", 14, 1),
+        FieldSpec("vin_b7", 15, 1),
+        FieldSpec("software_version", 16, 1),
+    ],
+    "BCP": [
+        FieldSpec("max_cell_voltage_v",     0, 2, scale=0.01, unit="V"),
+        FieldSpec("max_total_voltage_v",    2, 2, scale=0.1,  unit="V"),
+        FieldSpec("max_temperature_c",      4, 1, bias=-50.0, unit="C"),
+        FieldSpec("max_charge_current_a",   5, 2, scale=0.1, bias=-400.0, unit="A"),
+        FieldSpec("max_energy_kwh",         7, 2, scale=0.1, unit="kWh"),
+        FieldSpec("nominal_total_voltage_v", 9, 2, scale=0.1, unit="V"),
+        FieldSpec("soc",                    11, 1, unit="%"),
+        FieldSpec("current_battery_voltage_v", 12, 1, scale=2.0, unit="V"),
+        # NOTE: byte 12 layout is the most likely spot to differ from the
+        # standard. VERIFY current_battery_voltage_v scale/length carefully.
+    ],
+    "BRO": [
+        FieldSpec("ready", 0, 1),                       # 0xAA=就绪 0x00=未就绪
+    ],
+    "BCL": [
+        FieldSpec("voltage_demand_v",  0, 2, scale=0.1, unit="V"),
+        FieldSpec("current_demand_a",  2, 2, scale=0.1, bias=-400.0, unit="A"),
+        FieldSpec("charge_mode",       4, 1),                       # 1=恒压 2=恒流
+        FieldSpec("bms_voltage_v",     5, 2, scale=0.1, unit="V"),
+        FieldSpec("soc",               7, 1, unit="%"),
+    ],
+    "BCS": [
+        FieldSpec("voltage_v",         0, 2, scale=0.1, unit="V"),
+        FieldSpec("current_a",         2, 2, scale=0.1, bias=-400.0, unit="A"),
+        FieldSpec("max_cell_voltage_v",4, 2, scale=0.01, unit="V"),
+        FieldSpec("soc",               6, 1, unit="%"),
+        FieldSpec("remaining_time_min",7, 1, unit="min"),
+    ],
+    "BST": [
+        FieldSpec("reason_bits", 0, 1),
+        FieldSpec("fault_bits",  1, 4),
+        FieldSpec("error_bits",  5, 1),
+    ],
+}
