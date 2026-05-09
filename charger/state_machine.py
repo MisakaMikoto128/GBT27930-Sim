@@ -123,6 +123,9 @@ class ChargeStateMachine:
 
         self._precharge_stable_since: Optional[float] = None
 
+        # actions buffered by on_frame; flushed at start of next tick
+        self._buffered_actions: List[Action] = []
+
         self.session = SessionData()
 
     # -- public API ---------------------------------------------------------
@@ -145,7 +148,8 @@ class ChargeStateMachine:
         return self._enter(ChargeState.HANDSHAKE)
 
     def tick(self, now: float) -> List[Action]:
-        actions: List[Action] = []
+        actions: List[Action] = self._buffered_actions
+        self._buffered_actions = []
         if self._state == ChargeState.HANDSHAKE:
             actions.extend(self._tick_handshake(now))
         elif self._state == ChargeState.RECOGNITION:
@@ -166,6 +170,9 @@ class ChargeStateMachine:
             if (now - self._state_entered_at) > TIMEOUT_READY_S:
                 actions.append(Error("timeout", "no BRO within 5s"))
                 actions.extend(self._enter(ChargeState.ERROR))
+        elif self._state == ChargeState.CHARGING:
+            actions.extend(self._tick_periodic_chm(now))
+            actions.extend(self._tick_charging(now))
         return actions
 
     def on_frame(self, name: str, frame: Frame) -> List[Action]:
@@ -181,6 +188,21 @@ class ChargeStateMachine:
         if self._state == ChargeState.READY and name == "BRO":
             if frame.ready == 0xAA:
                 return self._enter(ChargeState.CHARGING)
+
+        if self._state == ChargeState.CHARGING and name == "BCL":
+            self.session.last_bcl = frame
+            self._last_bcl_at = self._clock()
+            self._psu.set_voltage(frame.voltage_demand_v)
+            self._psu.set_current_limit(frame.current_demand_a)
+            return []
+
+        if self._state == ChargeState.CHARGING and name == "BCS":
+            self.session.last_bcs = frame
+            self._last_bcs_at = self._clock()
+            overcurrent_actions = self._check_overcurrent(frame)
+            self._buffered_actions.extend(overcurrent_actions)
+            return []
+
         return []
 
     # -- private ------------------------------------------------------------
@@ -238,6 +260,9 @@ class ChargeStateMachine:
             self._last_bcl_at = self._clock()
             self._last_bcs_at = self._clock()
 
+        elif new_state == ChargeState.STOP:
+            self._psu.output_off()
+
         elif new_state == ChargeState.ERROR:
             self._psu.output_off()
 
@@ -280,6 +305,52 @@ class ChargeStateMachine:
                 out.append(Error("timeout", "precharge stability not reached"))
             out.extend(self._enter(ChargeState.ERROR))
         return out
+
+    def _tick_charging(self, now: float) -> List[Action]:
+        out: List[Action] = []
+        # 50ms CCS
+        if now >= self._next_ccs_at:
+            actual_v = self._psu.read_voltage()
+            actual_i = self._psu.read_current()
+            elapsed_min = int((now - self._state_entered_at) // 60)
+            ccs = CCS(voltage_v=actual_v, current_a=actual_i,
+                      charge_time_min=elapsed_min,
+                      remaining_time_min=0)
+            out.append(SendFrame("CCS", self._cfg.bms_addr, ccs.to_bytes()))
+            self._next_ccs_at = now + CCS_PERIOD_S
+        # watchdogs — collect all violations, enter ERROR once.
+        # A tiny epsilon (0.5 ms) is added to avoid false triggers caused by
+        # floating-point accumulation when the caller advances time in small
+        # increments (e.g. 50 ms × 20 = 1.000…09 s instead of exactly 1.0 s).
+        _WATCHDOG_EPS = 5e-4
+        timed_out = False
+        if (now - self._last_bcs_at) > TIMEOUT_CHARGING_BCS_S + _WATCHDOG_EPS:
+            out.append(Error("timeout", "no BCS for >1s"))
+            timed_out = True
+        if (now - self._last_bcl_at) > TIMEOUT_CHARGING_BCL_S + _WATCHDOG_EPS:
+            out.append(Error("timeout", "no BCL for >1s"))
+            timed_out = True
+        if timed_out:
+            out.extend(self._enter(ChargeState.ERROR))
+            return out
+        return out
+
+    def _check_overcurrent(self, bcs) -> List[Action]:
+        bcl = self.session.last_bcl
+        if bcl is None or bcl.current_demand_a <= 0:
+            return []
+        threshold = 1.1 * bcl.current_demand_a
+        if bcs.current_a > threshold:
+            self.session.overcurrent_strikes += 1
+        else:
+            self.session.overcurrent_strikes = 0
+        if self.session.overcurrent_strikes >= 3:
+            out = [Error("safety",
+                f"overcurrent: {bcs.current_a:.1f}A > "
+                f"110%×{bcl.current_demand_a:.1f}A for 3 BCS in a row")]
+            out.extend(self._enter(ChargeState.STOP))
+            return out
+        return []
 
     def _tick_handshake(self, now: float) -> List[Action]:
         out: List[Action] = []
