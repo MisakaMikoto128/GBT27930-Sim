@@ -1,14 +1,21 @@
 {
-  "device_name": "250kW Motor Controller",
-  "can_baud_rate": 500000,
+  "device_name": "GB/T 27930 充电桩模拟器",
+  "can_baud_rate": 250000,
   "can_channel": 0,
-  "speed_max": 3000,
-  "speed_min_setpoint": 10,
-  "allow_negative_speed": false,
-  "heartbeat_interval_ms": 300,
-  "query_interval_ms": 100,
-  "rx_pump_interval_ms": 30,
-  "ui_refresh_interval_ms": 200,
-  "link_timeout_ms": 500,
-  "chart_window_seconds": 60
+  "charger": {
+    "src_addr": 86,
+    "bms_addr": 244,
+    "priority": 6,
+    "cml_max_voltage_v": 750.0,
+    "cml_min_voltage_v": 200.0,
+    "cml_max_current_a": 250.0,
+    "cml_min_current_a": 0.0,
+    "tp_dt_interval_ms": 21,
+    "log_ring_size": 5000,
+    "log_collapse_periodic": true,
+    "mock_psu_ramp_v_per_s": 200.0,
+    "precharge_current_limit_a": 5.0,
+    "precharge_tolerance_v": 10.0,
+    "precharge_stable_ms": 500
+  }
 }
