@@ -96,3 +96,31 @@ def test_load_handles_wrong_types(tmp_path):
     p.write_text(json.dumps({"speed_max": "hello"}), encoding="utf-8")
     cfg = ConfigManager(str(p)).load()
     assert cfg.speed_max == 3000  # full default fallback
+
+
+def test_charger_config_defaults_when_block_missing(tmp_path, monkeypatch):
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text('{"device_name":"x","can_baud_rate":250000,"can_channel":0}',
+                        encoding="utf-8")
+    from config_manager import ConfigManager
+    cfg = ConfigManager(str(cfg_path)).load()
+    assert cfg.charger.src_addr == 0x56
+    assert cfg.charger.bms_addr == 0xF4
+    assert cfg.charger.cml_max_voltage_v == 750.0
+    assert cfg.charger.tp_dt_interval_ms == 21
+
+
+def test_charger_config_overrides(tmp_path):
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        '{"can_baud_rate":250000,"can_channel":0,'
+        '"charger":{"src_addr":80,"bms_addr":240,"cml_max_voltage_v":900.0,'
+        '"cml_max_current_a":300.0,"mock_psu_ramp_v_per_s":500.0}}',
+        encoding="utf-8")
+    from config_manager import ConfigManager
+    cfg = ConfigManager(str(cfg_path)).load()
+    assert cfg.charger.src_addr == 80
+    assert cfg.charger.bms_addr == 240
+    assert cfg.charger.cml_max_voltage_v == 900.0
+    assert cfg.charger.cml_max_current_a == 300.0
+    assert cfg.charger.mock_psu_ramp_v_per_s == 500.0

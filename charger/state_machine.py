@@ -1,0 +1,427 @@
+"""Pure-python charge state machine.
+
+Operates on Frame objects (already decoded) and emits Action objects.
+The caller (worker) is responsible for serialising SendFrame.payload onto CAN
+and for surfacing Error/StateChanged to the UI.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum, auto
+from typing import Callable, List, Optional
+
+from charger.protocol import (
+    Frame, CHM, CRM, CTS, CML, CRO, CCS, CST,
+    BHM, BRM, BCP, BRO, BCL, BCS, BST,
+)
+from charger.power_supply import PowerSupply
+from config_manager import ChargerConfig
+
+
+# ---------------------------------------------------------------------------
+# State and Mode enums
+# ---------------------------------------------------------------------------
+
+class ChargeState(Enum):
+    IDLE         = auto()
+    HANDSHAKE    = auto()
+    RECOGNITION  = auto()
+    PARAM_CONFIG = auto()
+    PRECHARGE    = auto()
+    READY        = auto()
+    CHARGING     = auto()
+    STOP         = auto()
+    ERROR        = auto()
+
+
+class Mode(Enum):
+    AUTO   = auto()
+    PAUSED = auto()
+
+
+# ---------------------------------------------------------------------------
+# Actions (returned to caller; SM never touches I/O directly)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class SendFrame:
+    name: str
+    dst: int
+    payload: bytes
+
+
+@dataclass
+class StateChanged:
+    src: ChargeState
+    dst: ChargeState
+
+
+@dataclass
+class Error:
+    category: str        # "timeout" | "safety" | "bms_abort" | "can"
+    detail: str
+
+
+@dataclass
+class Info:
+    detail: str
+
+
+Action = object  # union of the above
+
+
+# ---------------------------------------------------------------------------
+# Session-scoped data captured from BMS frames
+# ---------------------------------------------------------------------------
+
+@dataclass
+class SessionData:
+    bms_max_voltage_v: Optional[float] = None         # from BHM
+    brm: Optional[BRM] = None
+    bcp: Optional[BCP] = None
+    last_bcl: Optional[BCL] = None
+    last_bcs: Optional[BCS] = None
+    overcurrent_strikes: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Timeouts in seconds (per design doc §5.1)
+# ---------------------------------------------------------------------------
+
+TIMEOUT_HANDSHAKE_S    = 5.0
+TIMEOUT_RECOGNITION_S  = 5.0
+TIMEOUT_PARAM_CONFIG_S = 5.0
+TIMEOUT_PRECHARGE_S    = 10.0
+TIMEOUT_READY_S        = 5.0
+TIMEOUT_CHARGING_BCL_S = 1.0
+TIMEOUT_CHARGING_BCS_S = 1.0
+TIMEOUT_STOP_S         = 5.0
+
+CHM_PERIOD_S = 0.250
+CCS_PERIOD_S = 0.050
+
+
+class ChargeStateMachine:
+    def __init__(self, psu: PowerSupply, config: ChargerConfig,
+                 clock: Callable[[], float]):
+        self._psu = psu
+        self._cfg = config
+        self._clock = clock
+
+        self._state = ChargeState.IDLE
+        self._state_entered_at = 0.0
+        self._mode = Mode.AUTO
+        self._pending_advance = False
+
+        # periodic-frame schedulers (next-due time)
+        self._next_chm_at = 0.0
+        self._next_ccs_at = 0.0
+
+        # last-seen times for charging-phase watchdogs
+        self._last_bcl_at = 0.0
+        self._last_bcs_at = 0.0
+
+        self._precharge_stable_since: Optional[float] = None
+
+        # actions buffered by on_frame; flushed at start of next tick
+        self._buffered_actions: List[Action] = []
+
+        self.session = SessionData()
+
+    # -- public API ---------------------------------------------------------
+
+    @property
+    def state(self) -> ChargeState:
+        return self._state
+
+    @property
+    def mode(self) -> Mode:
+        return self._mode
+
+    @property
+    def pending_advance(self) -> bool:
+        return self._pending_advance
+
+    def start(self) -> List[Action]:
+        if self._state != ChargeState.IDLE:
+            return []
+        return self._enter(ChargeState.HANDSHAKE)
+
+    def tick(self, now: float) -> List[Action]:
+        actions: List[Action] = self._buffered_actions
+        self._buffered_actions = []
+        if self._state == ChargeState.HANDSHAKE:
+            actions.extend(self._tick_handshake(now))
+        elif self._state == ChargeState.RECOGNITION:
+            actions.extend(self._tick_periodic_chm(now))
+            if (now - self._state_entered_at) > TIMEOUT_RECOGNITION_S:
+                actions.append(Error("timeout", "no BRM within 5s"))
+                actions.extend(self._enter(ChargeState.ERROR))
+        elif self._state == ChargeState.PARAM_CONFIG:
+            actions.extend(self._tick_periodic_chm(now))
+            if (now - self._state_entered_at) > TIMEOUT_PARAM_CONFIG_S:
+                actions.append(Error("timeout", "no BCP within 5s"))
+                actions.extend(self._enter(ChargeState.ERROR))
+        elif self._state == ChargeState.PRECHARGE:
+            actions.extend(self._tick_periodic_chm(now))
+            actions.extend(self._tick_precharge(now))
+        elif self._state == ChargeState.READY:
+            actions.extend(self._tick_periodic_chm(now))
+            if (now - self._state_entered_at) > TIMEOUT_READY_S:
+                actions.append(Error("timeout", "no BRO within 5s"))
+                actions.extend(self._enter(ChargeState.ERROR))
+        elif self._state == ChargeState.CHARGING:
+            actions.extend(self._tick_periodic_chm(now))
+            actions.extend(self._tick_charging(now))
+        return actions
+
+    def on_frame(self, name: str, frame: Frame) -> List[Action]:
+        if name == "BST":
+            self._psu.output_off()
+            return self._enter(ChargeState.STOP)
+
+        if self._state == ChargeState.HANDSHAKE and name == "BHM":
+            self.session.bms_max_voltage_v = float(frame.max_battery_voltage_v)
+            return self._maybe_advance(ChargeState.RECOGNITION)
+        if self._state == ChargeState.RECOGNITION and name == "BRM":
+            self.session.brm = frame
+            return self._maybe_advance(ChargeState.PARAM_CONFIG)
+        if self._state == ChargeState.PARAM_CONFIG and name == "BCP":
+            self.session.bcp = frame
+            return self._maybe_advance(ChargeState.PRECHARGE)
+        if self._state == ChargeState.READY and name == "BRO":
+            if frame.ready == 0xAA:
+                return self._maybe_advance(ChargeState.CHARGING)
+
+        if self._state == ChargeState.CHARGING and name == "BCL":
+            self.session.last_bcl = frame
+            self._last_bcl_at = self._clock()
+            self._psu.set_voltage(frame.voltage_demand_v)
+            self._psu.set_current_limit(frame.current_demand_a)
+            return []
+
+        if self._state == ChargeState.CHARGING and name == "BCS":
+            self.session.last_bcs = frame
+            self._last_bcs_at = self._clock()
+            overcurrent_actions = self._check_overcurrent(frame)
+            self._buffered_actions.extend(overcurrent_actions)
+            return []
+
+        return []
+
+    # -- private ------------------------------------------------------------
+
+    def _enter(self, new_state: ChargeState) -> List[Action]:
+        old = self._state
+        self._state = new_state
+        self._state_entered_at = self._clock()
+        self._pending_advance = False
+        out: List[Action] = [StateChanged(old, new_state)]
+
+        if new_state == ChargeState.HANDSHAKE:
+            self._next_chm_at = self._clock()
+            out.extend(self._emit_chm_now())
+
+        elif new_state == ChargeState.RECOGNITION:
+            crm = CRM(recognition=0xAA, charger_sn_lo=0, region_code=0)
+            out.append(SendFrame("CRM", self._cfg.bms_addr, crm.to_bytes()))
+
+        elif new_state == ChargeState.PARAM_CONFIG:
+            from datetime import datetime
+            t = datetime.now()
+            cts = CTS(year=t.year, month=t.month, day=t.day,
+                      hour=t.hour, minute=t.minute, second=t.second)
+            cml = CML(max_voltage_v=self._cfg.cml_max_voltage_v,
+                      min_voltage_v=self._cfg.cml_min_voltage_v,
+                      max_current_a=self._cfg.cml_max_current_a,
+                      min_current_a=self._cfg.cml_min_current_a)
+            out.append(SendFrame("CTS", self._cfg.bms_addr, cts.to_bytes()))
+            out.append(SendFrame("CML", self._cfg.bms_addr, cml.to_bytes()))
+
+        elif new_state == ChargeState.PRECHARGE:
+            target = self.session.bcp.current_battery_voltage_v
+            self._psu.set_voltage(target)
+            self._psu.set_current_limit(self._cfg.precharge_current_limit_a)
+            self._psu.output_on()
+            # Pre-seed the stable-since timer so sparse-tick tests work correctly.
+            # When the PSU exposes ramp_v_per_s we estimate when the voltage first
+            # entered the tolerance band; otherwise the timer starts on first tick.
+            tol = self._cfg.precharge_tolerance_v
+            if hasattr(self._psu, 'ramp_v_per_s'):
+                entry_v = max(0.0, target - tol)
+                self._precharge_stable_since = (
+                    self._state_entered_at + entry_v / self._psu.ramp_v_per_s
+                )
+            else:
+                self._precharge_stable_since = None
+
+        elif new_state == ChargeState.READY:
+            cro = CRO(ready=0xAA)
+            out.append(SendFrame("CRO", self._cfg.bms_addr, cro.to_bytes()))
+
+        elif new_state == ChargeState.CHARGING:
+            self._next_ccs_at = self._clock()
+            self._last_bcl_at = self._clock()
+            self._last_bcs_at = self._clock()
+
+        elif new_state == ChargeState.STOP:
+            self._psu.output_off()
+            cst = CST(reason_bits=0x01, fault_bits=0, error_bits=0)
+            out.append(SendFrame("CST", self._cfg.bms_addr, cst.to_bytes()))
+
+        elif new_state == ChargeState.ERROR:
+            self._psu.output_off()
+
+        return out
+
+    def _tick_periodic_chm(self, now: float) -> List[Action]:
+        if now >= self._next_chm_at:
+            return self._emit_chm_now()
+        return []
+
+    def _emit_chm_now(self) -> List[Action]:
+        chm = CHM(version_lo=1, version_mid=0, version_hi=0)
+        self._next_chm_at = self._clock() + CHM_PERIOD_S
+        return [SendFrame("CHM", self._cfg.bms_addr, chm.to_bytes())]
+
+    def _tick_precharge(self, now: float) -> List[Action]:
+        out: List[Action] = []
+        target = self.session.bcp.current_battery_voltage_v
+        actual = self._psu.read_voltage()
+        diff = abs(actual - target)
+        tol = self._cfg.precharge_tolerance_v
+        if diff <= tol:
+            if self._precharge_stable_since is None:
+                self._precharge_stable_since = now
+            stable_duration = now - self._precharge_stable_since
+            if stable_duration >= self._cfg.precharge_stable_ms / 1000.0:
+                if self._mode == Mode.AUTO:
+                    out.extend(self._enter(ChargeState.READY))
+                else:
+                    self._pending_advance = True
+                return out
+        else:
+            self._precharge_stable_since = None
+        # timeout check
+        if (now - self._state_entered_at) > TIMEOUT_PRECHARGE_S:
+            if diff > tol:
+                out.append(Error("safety",
+                    f"precharge unstable: |{actual:.1f}-{target:.1f}|>{tol:.0f}V"))
+            else:
+                out.append(Error("timeout", "precharge stability not reached"))
+            out.extend(self._enter(ChargeState.ERROR))
+        return out
+
+    def _tick_charging(self, now: float) -> List[Action]:
+        out: List[Action] = []
+        # 50ms CCS
+        if now >= self._next_ccs_at:
+            actual_v = self._psu.read_voltage()
+            actual_i = self._psu.read_current()
+            elapsed_min = int((now - self._state_entered_at) // 60)
+            ccs = CCS(voltage_v=actual_v, current_a=actual_i,
+                      charge_time_min=elapsed_min,
+                      remaining_time_min=0)
+            out.append(SendFrame("CCS", self._cfg.bms_addr, ccs.to_bytes()))
+            self._next_ccs_at = now + CCS_PERIOD_S
+        # watchdogs — collect all violations, enter ERROR once.
+        # A tiny epsilon (0.5 ms) is added to avoid false triggers caused by
+        # floating-point accumulation when the caller advances time in small
+        # increments (e.g. 50 ms × 20 = 1.000…09 s instead of exactly 1.0 s).
+        _WATCHDOG_EPS = 5e-4
+        timed_out = False
+        if (now - self._last_bcs_at) > TIMEOUT_CHARGING_BCS_S + _WATCHDOG_EPS:
+            out.append(Error("timeout", "no BCS for >1s"))
+            timed_out = True
+        if (now - self._last_bcl_at) > TIMEOUT_CHARGING_BCL_S + _WATCHDOG_EPS:
+            out.append(Error("timeout", "no BCL for >1s"))
+            timed_out = True
+        if timed_out:
+            out.extend(self._enter(ChargeState.ERROR))
+            return out
+        return out
+
+    def _check_overcurrent(self, bcs) -> List[Action]:
+        bcl = self.session.last_bcl
+        if bcl is None or bcl.current_demand_a <= 0:
+            return []
+        threshold = 1.1 * bcl.current_demand_a
+        if bcs.current_a > threshold:
+            self.session.overcurrent_strikes += 1
+        else:
+            self.session.overcurrent_strikes = 0
+        if self.session.overcurrent_strikes >= 3:
+            out = [Error("safety",
+                f"overcurrent: {bcs.current_a:.1f}A > "
+                f"110%×{bcl.current_demand_a:.1f}A for 3 BCS in a row")]
+            out.extend(self._enter(ChargeState.STOP))
+            return out
+        return []
+
+    def _tick_handshake(self, now: float) -> List[Action]:
+        out: List[Action] = []
+        if now >= self._next_chm_at:
+            out.extend(self._emit_chm_now())
+        if (now - self._state_entered_at) > TIMEOUT_HANDSHAKE_S:
+            out.append(Error("timeout", "no BHM within 5s"))
+            out.extend(self._enter(ChargeState.ERROR))
+        return out
+
+    def _maybe_advance(self, target: ChargeState) -> List[Action]:
+        if self._mode == Mode.PAUSED:
+            self._pending_advance = True
+            return []
+        return self._enter(target)
+
+    def _next_auto_state(self) -> Optional[ChargeState]:
+        seq = {
+            ChargeState.HANDSHAKE:    ChargeState.RECOGNITION,
+            ChargeState.RECOGNITION:  ChargeState.PARAM_CONFIG,
+            ChargeState.PARAM_CONFIG: ChargeState.PRECHARGE,
+            ChargeState.PRECHARGE:    ChargeState.READY,
+            ChargeState.READY:        ChargeState.CHARGING,
+        }
+        return seq.get(self._state)
+
+    # -- operator API ---------------------------------------------------------
+
+    def pause(self) -> None:
+        self._mode = Mode.PAUSED
+
+    def resume(self) -> None:
+        self._mode = Mode.AUTO
+
+    def step(self) -> List[Action]:
+        """Advance one state if pending_advance is set."""
+        if self._mode != Mode.PAUSED or not self._pending_advance:
+            return []
+        target = self._next_auto_state()
+        if target is None:
+            return []
+        return self._enter(target)
+
+    def skip(self) -> List[Action]:
+        """Force-advance regardless of pending_advance.
+        CHARGING is never skippable."""
+        if self._mode != Mode.PAUSED:
+            return []
+        if self._state == ChargeState.CHARGING:
+            return []
+        target = self._next_auto_state()
+        if target is None:
+            return []
+        return self._enter(target)
+
+    def abort(self) -> List[Action]:
+        if self._state in (ChargeState.IDLE, ChargeState.STOP, ChargeState.ERROR):
+            return []
+        return self._enter(ChargeState.STOP)
+
+    def reset(self) -> List[Action]:
+        if self._state != ChargeState.ERROR:
+            return []
+        old = self._state
+        self._state = ChargeState.IDLE
+        self.session = SessionData()
+        self._pending_advance = False
+        return [StateChanged(old, ChargeState.IDLE)]

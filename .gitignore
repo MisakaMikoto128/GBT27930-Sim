@@ -12,3 +12,5 @@ release/
 .venv/
 .build_cache/
 .superpowers/
+logs/*.log
+logs/*.csv

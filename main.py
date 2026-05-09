@@ -1,15 +1,13 @@
-# main.py
-"""Entry point for the 250kW motor controller HMI."""
+"""Entry point for the GB/T 27930 charger simulator."""
 import sys
 
 from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QApplication, QMainWindow
 from qfluentwidgets import setThemeColor
 
 from config_manager import ConfigManager
 from HDL_CAN import CANDev
-from motor_widget import MotorWidget
+from ui.charger_widget import ChargerWidget
 
 
 class MainWindow(QMainWindow):
@@ -21,22 +19,19 @@ class MainWindow(QMainWindow):
             channel=self._cfg.can_channel,
         )
         setThemeColor("#28afe9")
-
-        self._widget = MotorWidget(can_device=self._can, config=self._cfg, parent=self)
+        self._widget = ChargerWidget(can_dev=self._can, config=self._cfg, parent=self)
         self.setCentralWidget(self._widget)
         self.setWindowTitle(self._cfg.device_name)
-        self.setWindowIcon(QIcon("./img/star.png"))
-        self.resize(1200, 800)
-        self.setMinimumSize(1024, 720)
+        self.resize(1280, 820)
+        self.setMinimumSize(1100, 700)
 
-    def closeEvent(self, event):
-        # MotorWidget.closeEvent handles safe-stop; just close device on quit.
+    def closeEvent(self, ev):
         try:
             self._widget.close()
         finally:
             if self._can.isCanOpen:
                 self._can.close_device()
-        event.accept()
+        ev.accept()
 
 
 def main():
@@ -45,8 +40,7 @@ def main():
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
     app = QApplication(sys.argv)
-    w = MainWindow()
-    w.show()
+    w = MainWindow(); w.show()
     sys.exit(app.exec_())
 
 
