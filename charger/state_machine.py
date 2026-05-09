@@ -176,18 +176,22 @@ class ChargeStateMachine:
         return actions
 
     def on_frame(self, name: str, frame: Frame) -> List[Action]:
+        if name == "BST":
+            self._psu.output_off()
+            return self._enter(ChargeState.STOP)
+
         if self._state == ChargeState.HANDSHAKE and name == "BHM":
             self.session.bms_max_voltage_v = float(frame.max_battery_voltage_v)
-            return self._enter(ChargeState.RECOGNITION)
+            return self._maybe_advance(ChargeState.RECOGNITION)
         if self._state == ChargeState.RECOGNITION and name == "BRM":
             self.session.brm = frame
-            return self._enter(ChargeState.PARAM_CONFIG)
+            return self._maybe_advance(ChargeState.PARAM_CONFIG)
         if self._state == ChargeState.PARAM_CONFIG and name == "BCP":
             self.session.bcp = frame
-            return self._enter(ChargeState.PRECHARGE)
+            return self._maybe_advance(ChargeState.PRECHARGE)
         if self._state == ChargeState.READY and name == "BRO":
             if frame.ready == 0xAA:
-                return self._enter(ChargeState.CHARGING)
+                return self._maybe_advance(ChargeState.CHARGING)
 
         if self._state == ChargeState.CHARGING and name == "BCL":
             self.session.last_bcl = frame
@@ -262,6 +266,8 @@ class ChargeStateMachine:
 
         elif new_state == ChargeState.STOP:
             self._psu.output_off()
+            cst = CST(reason_bits=0x01, fault_bits=0, error_bits=0)
+            out.append(SendFrame("CST", self._cfg.bms_addr, cst.to_bytes()))
 
         elif new_state == ChargeState.ERROR:
             self._psu.output_off()
@@ -360,3 +366,62 @@ class ChargeStateMachine:
             out.append(Error("timeout", "no BHM within 5s"))
             out.extend(self._enter(ChargeState.ERROR))
         return out
+
+    def _maybe_advance(self, target: ChargeState) -> List[Action]:
+        if self._mode == Mode.PAUSED:
+            self._pending_advance = True
+            return []
+        return self._enter(target)
+
+    def _next_auto_state(self) -> Optional[ChargeState]:
+        seq = {
+            ChargeState.HANDSHAKE:    ChargeState.RECOGNITION,
+            ChargeState.RECOGNITION:  ChargeState.PARAM_CONFIG,
+            ChargeState.PARAM_CONFIG: ChargeState.PRECHARGE,
+            ChargeState.PRECHARGE:    ChargeState.READY,
+            ChargeState.READY:        ChargeState.CHARGING,
+        }
+        return seq.get(self._state)
+
+    # -- operator API ---------------------------------------------------------
+
+    def pause(self) -> None:
+        self._mode = Mode.PAUSED
+
+    def resume(self) -> None:
+        self._mode = Mode.AUTO
+
+    def step(self) -> List[Action]:
+        """Advance one state if pending_advance is set."""
+        if self._mode != Mode.PAUSED or not self._pending_advance:
+            return []
+        target = self._next_auto_state()
+        if target is None:
+            return []
+        return self._enter(target)
+
+    def skip(self) -> List[Action]:
+        """Force-advance regardless of pending_advance.
+        CHARGING is never skippable."""
+        if self._mode != Mode.PAUSED:
+            return []
+        if self._state == ChargeState.CHARGING:
+            return []
+        target = self._next_auto_state()
+        if target is None:
+            return []
+        return self._enter(target)
+
+    def abort(self) -> List[Action]:
+        if self._state in (ChargeState.IDLE, ChargeState.STOP, ChargeState.ERROR):
+            return []
+        return self._enter(ChargeState.STOP)
+
+    def reset(self) -> List[Action]:
+        if self._state != ChargeState.ERROR:
+            return []
+        old = self._state
+        self._state = ChargeState.IDLE
+        self.session = SessionData()
+        self._pending_advance = False
+        return [StateChanged(old, ChargeState.IDLE)]
