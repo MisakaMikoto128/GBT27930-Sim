@@ -146,9 +146,7 @@ FRAME_SPECS: Dict[str, List[FieldSpec]] = {
     "CRM": [
         FieldSpec("recognition", 0, 1),                     # 0xAA=辨识成功 0x00=未辨识
         FieldSpec("charger_sn_lo", 1, 4),                   # placeholder; see standard
-        FieldSpec("region_code_b0", 5, 1),                  # split from 3-byte region code
-        FieldSpec("region_code_b1", 6, 1),
-        FieldSpec("region_code_b2", 7, 1),
+        FieldSpec("region_code", 5, 3),
     ],
     "CTS": [
         FieldSpec("year",   0, 2),

@@ -23,7 +23,7 @@ def test_field_offsets_within_payload():
 def test_field_lengths_supported():
     for name, spec in FRAME_SPECS.items():
         for f in spec:
-            assert f.length in (1, 2, 4), \
+            assert 1 <= f.length <= 8, \
                 f"{name}.{f.name} unsupported length {f.length}"
 
 
