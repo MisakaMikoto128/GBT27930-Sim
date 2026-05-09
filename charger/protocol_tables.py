@@ -59,7 +59,7 @@ class FieldSpec:
     """
     name: str
     byte_offset: int
-    length: int                # 1, 2, or 4 bytes
+    length: int                # 1..8 bytes
     scale: float = 1.0
     bias: float = 0.0
     unit: str = ""
