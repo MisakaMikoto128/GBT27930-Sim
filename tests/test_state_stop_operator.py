@@ -104,3 +104,58 @@ def test_reset_only_works_from_error():
     assert sm.state == ChargeState.ERROR
     sm.reset()
     assert sm.state == ChargeState.IDLE
+
+
+def test_bst_in_idle_or_stop_is_a_noop():
+    now = [0.0]
+    psu = MockPowerSupply(ramp_v_per_s=2000.0, clock=lambda: now[0])
+    sm = ChargeStateMachine(psu=psu, config=ChargerConfig(), clock=lambda: now[0])
+    # IDLE: BST should be a no-op
+    actions = sm.on_frame("BST", BST(reason_bits=0x01, fault_bits=0, error_bits=0))
+    assert actions == []
+    assert sm.state == ChargeState.IDLE
+    # Drive to STOP, then a second BST must NOT re-emit CST
+    sm, now, psu = _drive_to_charging()
+    sm.on_frame("BST", BST(reason_bits=0x01, fault_bits=0, error_bits=0))
+    assert sm.state == ChargeState.STOP
+    actions = sm.on_frame("BST", BST(reason_bits=0x02, fault_bits=0, error_bits=0))
+    assert actions == []
+
+
+def test_start_after_stop_reenters_handshake():
+    sm, now, psu = _drive_to_charging()
+    sm.on_frame("BHM", BHM(max_battery_voltage_v=600.0))   # populate session
+    sm.abort()
+    assert sm.state == ChargeState.STOP
+    actions = sm.start()
+    assert sm.state == ChargeState.HANDSHAKE
+    # session was cleared by start-after-stop
+    assert sm.session.bms_max_voltage_v is None
+    assert any(isinstance(a, SendFrame) and a.name == "CHM" for a in actions)
+
+
+def test_bcl_voltage_and_current_clamped_to_cml():
+    sm, now, psu = _drive_to_charging()
+    # Default CML max voltage 750V, max current 250A
+    sm.on_frame("BCL", BCL(voltage_demand_v=1000.0, current_demand_a=80.0,
+                           charge_mode=1, bms_voltage_v=600.0, soc=32))
+    assert psu._setpoint_v == 750.0
+    sm.on_frame("BCL", BCL(voltage_demand_v=600.0, current_demand_a=400.0,
+                           charge_mode=1, bms_voltage_v=600.0, soc=32))
+    assert psu._current_limit_a == 250.0
+
+
+def test_cst_reason_codes_distinguish_paths():
+    from charger.state_machine import (
+        STOP_REASON_BMS_REQUEST, STOP_REASON_OPERATOR,
+    )
+    # operator abort
+    sm, _, _ = _drive_to_charging()
+    actions = sm.abort()
+    cst = [a for a in actions if isinstance(a, SendFrame) and a.name == "CST"][0]
+    assert cst.payload[0] == STOP_REASON_OPERATOR
+    # BMS-driven (BST received)
+    sm, _, _ = _drive_to_charging()
+    actions = sm.on_frame("BST", BST(reason_bits=0x01, fault_bits=0, error_bits=0))
+    cst = [a for a in actions if isinstance(a, SendFrame) and a.name == "CST"][0]
+    assert cst.payload[0] == STOP_REASON_BMS_REQUEST

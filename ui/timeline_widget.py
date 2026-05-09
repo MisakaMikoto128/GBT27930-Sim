@@ -17,13 +17,14 @@ _TS_DY = 36
 _STATES = [
     ChargeState.IDLE, ChargeState.HANDSHAKE, ChargeState.RECOGNITION,
     ChargeState.PARAM_CONFIG, ChargeState.PRECHARGE, ChargeState.READY,
-    ChargeState.CHARGING, ChargeState.STOP,
+    ChargeState.CHARGING, ChargeState.STOP, ChargeState.ERROR,
 ]
 _LABELS = {
     ChargeState.IDLE: "IDLE", ChargeState.HANDSHAKE: "HS",
     ChargeState.RECOGNITION: "REC", ChargeState.PARAM_CONFIG: "PARAM",
     ChargeState.PRECHARGE: "PRE", ChargeState.READY: "READY",
     ChargeState.CHARGING: "CHG", ChargeState.STOP: "STOP",
+    ChargeState.ERROR: "ERR",
 }
 
 
@@ -71,7 +72,9 @@ class TimelineWidget(QFrame):
             x = int(_PAD_X + i * step)
             entered = self._entries.get(st)
             if st == self._current:
-                p.setBrush(QBrush(QColor("#28afe9")))
+                # ERROR is highlighted red; everything else uses the active blue.
+                color = "#e83a3a" if st == ChargeState.ERROR else "#28afe9"
+                p.setBrush(QBrush(QColor(color)))
                 p.setPen(Qt.NoPen)
             elif entered is not None:
                 p.setBrush(QBrush(QColor("#7cc7e8")))

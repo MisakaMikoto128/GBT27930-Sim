@@ -92,10 +92,15 @@ TIMEOUT_PRECHARGE_S    = 10.0
 TIMEOUT_READY_S        = 5.0
 TIMEOUT_CHARGING_BCL_S = 1.0
 TIMEOUT_CHARGING_BCS_S = 1.0
-TIMEOUT_STOP_S         = 5.0
 
 CHM_PERIOD_S = 0.250
 CCS_PERIOD_S = 0.050
+
+# Reason codes carried in CST.reason_bits when entering STOP.
+# Placeholder values pending GB/T 27930-2015 Appendix verification.
+STOP_REASON_BMS_REQUEST = 0x00       # BMS sent BST first — we acknowledge
+STOP_REASON_OPERATOR    = 0x01       # operator pressed abort
+STOP_REASON_SAFETY      = 0x02       # safety rule tripped (overcurrent, etc.)
 
 
 class ChargeStateMachine:
@@ -140,6 +145,11 @@ class ChargeStateMachine:
         return self._pending_advance
 
     def start(self) -> List[Action]:
+        # Allow restart after a completed STOP — clear session and re-handshake.
+        if self._state == ChargeState.STOP:
+            self.session = SessionData()
+            self._pending_advance = False
+            return self._enter(ChargeState.HANDSHAKE)
         if self._state != ChargeState.IDLE:
             return []
         return self._enter(ChargeState.HANDSHAKE)
@@ -174,8 +184,11 @@ class ChargeStateMachine:
 
     def on_frame(self, name: str, frame: Frame) -> List[Action]:
         if name == "BST":
+            # Already stopped or never started — nothing to do (avoid duplicate CST).
+            if self._state in (ChargeState.IDLE, ChargeState.STOP, ChargeState.ERROR):
+                return []
             self._psu.output_off()
-            return self._enter(ChargeState.STOP)
+            return self._enter(ChargeState.STOP, stop_reason=STOP_REASON_BMS_REQUEST)
 
         if self._state == ChargeState.HANDSHAKE and name == "BHM":
             self.session.bms_max_voltage_v = float(frame.max_battery_voltage_v)
@@ -193,8 +206,15 @@ class ChargeStateMachine:
         if self._state == ChargeState.CHARGING and name == "BCL":
             self.session.last_bcl = frame
             self._last_bcl_at = self._clock()
-            self._psu.set_voltage(frame.voltage_demand_v)
-            self._psu.set_current_limit(frame.current_demand_a)
+            # Clamp to CML window — never let BMS demands push the PSU outside
+            # what we advertised in CML. Real hardware would refuse anyway;
+            # clamping here makes the behaviour explicit and the log honest.
+            v = max(self._cfg.cml_min_voltage_v,
+                    min(frame.voltage_demand_v, self._cfg.cml_max_voltage_v))
+            i = max(self._cfg.cml_min_current_a,
+                    min(frame.current_demand_a, self._cfg.cml_max_current_a))
+            self._psu.set_voltage(v)
+            self._psu.set_current_limit(i)
             return []
 
         if self._state == ChargeState.CHARGING and name == "BCS":
@@ -208,7 +228,8 @@ class ChargeStateMachine:
 
     # -- private ------------------------------------------------------------
 
-    def _enter(self, new_state: ChargeState) -> List[Action]:
+    def _enter(self, new_state: ChargeState,
+               *, stop_reason: int = STOP_REASON_OPERATOR) -> List[Action]:
         old = self._state
         self._state = new_state
         self._state_entered_at = self._clock()
@@ -263,7 +284,7 @@ class ChargeStateMachine:
 
         elif new_state == ChargeState.STOP:
             self._psu.output_off()
-            cst = CST(reason_bits=0x01, fault_bits=0, error_bits=0)
+            cst = CST(reason_bits=stop_reason, fault_bits=0, error_bits=0)
             out.append(SendFrame("CST", self._cfg.bms_addr, cst.to_bytes()))
 
         elif new_state == ChargeState.ERROR:
@@ -351,7 +372,7 @@ class ChargeStateMachine:
             out = [Error("safety",
                 f"overcurrent: {bcs.current_a:.1f}A > "
                 f"110%×{bcl.current_demand_a:.1f}A for 3 BCS in a row")]
-            out.extend(self._enter(ChargeState.STOP))
+            out.extend(self._enter(ChargeState.STOP, stop_reason=STOP_REASON_SAFETY))
             return out
         return []
 
