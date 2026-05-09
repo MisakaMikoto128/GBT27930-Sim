@@ -6,15 +6,15 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
-from PyQt5.QtCore import QThread, pyqtSignal, pyqtSlot, Qt, QMetaObject
+from PyQt5.QtCore import QThread, pyqtSignal
 
-from charger.can_bus import ZlgCanBus, encode_29bit_id, decode_29bit_id, CanError
+from charger.can_bus import encode_29bit_id, decode_29bit_id, CanError
 from charger.j1939_transport import J1939Transport
 from charger.protocol import FRAME_CLASSES, PGN_TO_NAME
+from charger.protocol_tables import PGN_TP_CM, PGN_TP_DT
 from charger.power_supply import MockPowerSupply, PowerSupply
 from charger.state_machine import (
-    ChargeStateMachine, ChargeState, Mode,
-    SendFrame, StateChanged, Error, Info,
+    ChargeStateMachine, SendFrame, StateChanged, Error,
 )
 from config_manager import ChargerConfig
 
@@ -39,8 +39,6 @@ class ChargingWorker(QThread):
     lastFrameUpdated  = pyqtSignal(str, object)         # (name, frame)
     stateChanged      = pyqtSignal(object, object)      # (ChargeState, ChargeState)
     errorRaised       = pyqtSignal(str, str)            # (category, detail)
-    infoRaised        = pyqtSignal(str)
-    psuReadingsTicked = pyqtSignal(float, float)        # (volts, amps)
 
     def __init__(self, bus, config: ChargerConfig,
                  psu: Optional[PowerSupply] = None, parent=None):
@@ -105,10 +103,7 @@ class ChargingWorker(QThread):
             now = clock()
             actions = self._sm.tick(now)
             self._dispatch_actions(actions)
-            # 5. emit PSU readings at ~20 Hz piggybacking on the tick
-            self.psuReadingsTicked.emit(
-                self._psu.read_voltage(), self._psu.read_current())
-            # 6. sleep until next tick
+            # 5. sleep until next tick
             next_tick += TICK_INTERVAL_S
             sleep_s = next_tick - time.monotonic()
             if sleep_s > 0:
@@ -197,8 +192,6 @@ class ChargingWorker(QThread):
                 self.stateChanged.emit(a.src, a.dst)
             elif isinstance(a, Error):
                 self.errorRaised.emit(a.category, a.detail)
-            elif isinstance(a, Info):
-                self.infoRaised.emit(a.detail)
 
     def _log_frame_tx(self, cid: int, data: bytes):
         name, pgn, summary = self._classify(cid, data)
@@ -213,7 +206,6 @@ class ChargingWorker(QThread):
             can_id=cid, pgn=pgn, name=name, raw=bytes(data), summary=summary))
 
     def _classify(self, cid: int, data: bytes):
-        from charger.protocol_tables import PGN_TP_CM, PGN_TP_DT
         _prio, pgn, _dst, _src = decode_29bit_id(cid)
         if pgn == PGN_TP_CM:
             return "TP.CM", pgn, ""

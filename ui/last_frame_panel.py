@@ -1,5 +1,5 @@
 """Cards showing the last-received BHM/BRM/BCP/BCL/BCS values."""
-from typing import Dict, Optional
+from typing import Dict
 
 from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QVBoxLayout

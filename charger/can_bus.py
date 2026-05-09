@@ -1,7 +1,7 @@
 """ZLG ControlCAN wrapper + J1939 29-bit ID utilities."""
-from typing import Optional, Tuple
+from typing import Tuple
 
-from HDL_CAN import CANDev, CANMsg
+from HDL_CAN import CANDev
 
 
 def is_pdu1(pgn: int) -> bool:

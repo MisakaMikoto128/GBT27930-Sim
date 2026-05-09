@@ -1,7 +1,7 @@
 @echo off
 :: ============================================================
-:: 250kW Motor Controller HMI - Build as single .exe file
-:: Output: release\v<version>\MotorController.exe
+:: GB/T 27930 Charger Simulator - Build as single .exe file
+:: Output: release\v<version>\GBT27930Sim.exe
 :: ============================================================
 cd /d "%~dp0"
 python build.py onefile

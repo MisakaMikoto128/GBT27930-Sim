@@ -1,12 +1,10 @@
 """Frame log view: TableView + filter row + byte inspector below."""
-from PyQt5.QtCore import (QSortFilterProxyModel, Qt, pyqtSignal)
+from PyQt5.QtCore import QSortFilterProxyModel, pyqtSignal
 from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import (
-    QFrame, QHBoxLayout, QHeaderView, QLineEdit, QPushButton, QTableView,
-    QVBoxLayout, QWidget,
+    QFrame, QHBoxLayout, QHeaderView, QLineEdit, QTableView, QVBoxLayout,
 )
-from qfluentwidgets import (BodyLabel, CaptionLabel, CheckBox, PushButton,
-                             StrongBodyLabel)
+from qfluentwidgets import BodyLabel, CheckBox, PushButton, StrongBodyLabel
 
 from charger.protocol import FRAME_CLASSES
 from charger.protocol_tables import FRAME_SPECS

@@ -1,8 +1,8 @@
-"""Bottom control panel: start/pause/step/skip/abort/reset + parameter inputs."""
+"""Bottom control panel: start/pause/step/skip/abort/reset."""
 from PyQt5.QtCore import pyqtSignal
-from PyQt5.QtWidgets import QDoubleSpinBox, QFrame, QHBoxLayout, QLabel, QVBoxLayout
-from qfluentwidgets import (BodyLabel, CaptionLabel, FluentIcon as FIF,
-                             MessageBox, PrimaryPushButton, PushButton)
+from PyQt5.QtWidgets import QFrame, QHBoxLayout, QVBoxLayout
+from qfluentwidgets import (FluentIcon as FIF, MessageBox,
+                             PrimaryPushButton, PushButton)
 
 from charger.state_machine import ChargeState
 

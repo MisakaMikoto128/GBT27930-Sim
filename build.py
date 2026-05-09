@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-250kW Motor Controller HMI - Nuitka Build Script
+GB/T 27930 Charger Simulator - Nuitka Build Script
 =======================================================
 Usage:
     python build.py [folder|onefile]
@@ -39,17 +39,17 @@ RELEASE_ROOT = SCRIPT_DIR / 'release'
 CERT_PFX     = SCRIPT_DIR / 'build_sign.pfx'
 
 # -- App metadata ----------------------------------------------
-APP_NAME      = 'MotorController'
-APP_DESC      = '250kW Motor Controller HMI'
-APP_COMPANY   = 'MotorDrive'
-APP_COPYRIGHT = f'Copyright 2026-{datetime.now().year} MotorDrive'
+APP_NAME      = 'GBT27930Sim'
+APP_DESC      = 'GB/T 27930 Charger Simulator'
+APP_COMPANY   = 'GBT27930Sim'
+APP_COPYRIGHT = f'Copyright 2026-{datetime.now().year} GBT27930Sim'
 # Files / dirs copied alongside exe in the release folder
 CONFIG_FILES  = ['config.json']          # auto-generated on first run; copied if present
 DATA_FILES    = ['ControlCAN.dll']       # CAN hardware driver DLL (required at runtime)
 DATA_DIRS     = ['img', 'resource']      # icons and avatars
 
 # -- Code-signing ----------------------------------------------
-CERT_PWD = 'MotorCtrl_Build_Sign!'
+CERT_PWD = 'GBT27930Sim_Build_Sign!'
 TIMESTAMP_SERVERS: List[str] = [
     'http://timestamp.digicert.com',
     'http://timestamp.sectigo.com',

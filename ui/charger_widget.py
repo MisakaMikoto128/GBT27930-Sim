@@ -1,13 +1,12 @@
 """Single-page composite widget: top bar + timeline + log + last-frame + control."""
 from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import (QFrame, QHBoxLayout, QVBoxLayout, QWidget)
+from PyQt5.QtWidgets import QFrame, QHBoxLayout, QVBoxLayout
 from qfluentwidgets import (BodyLabel, FluentIcon as FIF, IconInfoBadge,
                              InfoBar, InfoBarPosition, InfoLevel,
-                             PrimaryPushButton, PushButton, StrongBodyLabel,
-                             ToggleButton)
+                             StrongBodyLabel, ToggleButton)
 
 from charger.log_writer import SessionLogger
-from charger.state_machine import ChargeState, Mode
+from charger.state_machine import ChargeState
 from charger.worker import ChargingWorker
 from ui.control_panel import ControlPanel
 from ui.frame_log_model import FrameLogModel

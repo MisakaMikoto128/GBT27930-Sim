@@ -7,9 +7,9 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Callable, Deque, Dict, Optional, Tuple
+from typing import Callable, Deque, Dict, Optional
 
-from charger.can_bus import encode_29bit_id, decode_29bit_id, is_pdu1
+from charger.can_bus import encode_29bit_id, decode_29bit_id
 from charger.protocol_tables import (
     PGN_TP_CM, PGN_TP_DT, TP_CM_BAM,
 )

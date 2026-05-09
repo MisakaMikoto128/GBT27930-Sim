@@ -19,8 +19,6 @@ pip install -r requirements.txt
 python main.py
 ```
 
-电机控制器 HMI 仍可通过 `python main_motor.py` 启动。
-
 ## 调试操作
 
 UI 上半部：日志表（带筛选 / 折叠周期帧 / 字节级解析）+ 最后一帧面板

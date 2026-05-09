@@ -6,14 +6,11 @@ and for surfacing Error/StateChanged to the UI.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Callable, List, Optional
 
-from charger.protocol import (
-    Frame, CHM, CRM, CTS, CML, CRO, CCS, CST,
-    BHM, BRM, BCP, BRO, BCL, BCS, BST,
-)
+from charger.protocol import Frame, CHM, CRM, CTS, CML, CRO, CCS, CST, BRM, BCP, BCL, BCS
 from charger.power_supply import PowerSupply
 from config_manager import ChargerConfig
 
