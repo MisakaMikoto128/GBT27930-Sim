@@ -75,6 +75,10 @@ def pack_fields(spec: List[FieldSpec], payload_len: int, **values) -> bytes:
     for f in spec:
         if f.name not in values:
             raise KeyError(f"missing value for field '{f.name}'")
+        if f.byte_offset + f.length > payload_len:
+            raise ValueError(
+                f"field '{f.name}' [offset={f.byte_offset}, length={f.length}] "
+                f"exceeds payload_len={payload_len}")
         physical = float(values[f.name])
         raw = int(round((physical - f.bias) / f.scale))
         if f.signed:

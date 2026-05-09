@@ -1,3 +1,5 @@
+import pytest
+
 from charger.protocol_tables import (
     ADDR_CHARGER_DEFAULT, ADDR_BMS_DEFAULT,
     PGN_CHM, PGN_CRM, PGN_BHM, PGN_BRM,
@@ -54,3 +56,9 @@ def test_unpack_ignores_unfilled_bytes():
     data = bytes([0xFF, 0xFF, 0x10, 0x27, 0xFF, 0xFF, 0xFF, 0xFF])
     out = unpack_fields(spec, data)
     assert abs(out["v"] - 1000.0) < 1e-6   # 0x2710 * 0.1
+
+
+def test_pack_rejects_field_exceeding_payload_len():
+    spec = [FieldSpec("v", 7, 2, scale=0.1)]
+    with pytest.raises(ValueError, match="exceeds payload_len"):
+        pack_fields(spec, 8, v=10.0)
