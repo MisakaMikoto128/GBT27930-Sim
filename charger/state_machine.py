@@ -144,15 +144,30 @@ class ChargeStateMachine:
 
     def tick(self, now: float) -> List[Action]:
         actions: List[Action] = []
-        # state-specific periodic emissions and timeout checks
         if self._state == ChargeState.HANDSHAKE:
             actions.extend(self._tick_handshake(now))
+        elif self._state == ChargeState.RECOGNITION:
+            actions.extend(self._tick_periodic_chm(now))
+            if (now - self._state_entered_at) > TIMEOUT_RECOGNITION_S:
+                actions.append(Error("timeout", "no BRM within 5s"))
+                actions.extend(self._enter(ChargeState.ERROR))
+        elif self._state == ChargeState.PARAM_CONFIG:
+            actions.extend(self._tick_periodic_chm(now))
+            if (now - self._state_entered_at) > TIMEOUT_PARAM_CONFIG_S:
+                actions.append(Error("timeout", "no BCP within 5s"))
+                actions.extend(self._enter(ChargeState.ERROR))
         return actions
 
     def on_frame(self, name: str, frame: Frame) -> List[Action]:
         if self._state == ChargeState.HANDSHAKE and name == "BHM":
             self.session.bms_max_voltage_v = float(frame.max_battery_voltage_v)
             return self._enter(ChargeState.RECOGNITION)
+        if self._state == ChargeState.RECOGNITION and name == "BRM":
+            self.session.brm = frame
+            return self._enter(ChargeState.PARAM_CONFIG)
+        if self._state == ChargeState.PARAM_CONFIG and name == "BCP":
+            self.session.bcp = frame
+            return self._enter(ChargeState.PRECHARGE)
         return []
 
     # -- private ------------------------------------------------------------
@@ -163,12 +178,42 @@ class ChargeStateMachine:
         self._state_entered_at = self._clock()
         self._pending_advance = False
         out: List[Action] = [StateChanged(old, new_state)]
+
         if new_state == ChargeState.HANDSHAKE:
-            self._next_chm_at = self._clock()       # send first CHM immediately on next tick
+            self._next_chm_at = self._clock()
             out.extend(self._emit_chm_now())
+
+        elif new_state == ChargeState.RECOGNITION:
+            crm = CRM(recognition=0xAA, charger_sn_lo=0, region_code=0)
+            out.append(SendFrame("CRM", self._cfg.bms_addr, crm.to_bytes()))
+
+        elif new_state == ChargeState.PARAM_CONFIG:
+            from datetime import datetime
+            t = datetime.now()
+            cts = CTS(year=t.year, month=t.month, day=t.day,
+                      hour=t.hour, minute=t.minute, second=t.second)
+            cml = CML(max_voltage_v=self._cfg.cml_max_voltage_v,
+                      min_voltage_v=self._cfg.cml_min_voltage_v,
+                      max_current_a=self._cfg.cml_max_current_a,
+                      min_current_a=self._cfg.cml_min_current_a)
+            out.append(SendFrame("CTS", self._cfg.bms_addr, cts.to_bytes()))
+            out.append(SendFrame("CML", self._cfg.bms_addr, cml.to_bytes()))
+
+        elif new_state == ChargeState.PRECHARGE:
+            target = self.session.bcp.current_battery_voltage_v
+            self._psu.set_voltage(target)
+            self._psu.set_current_limit(self._cfg.precharge_current_limit_a)
+            self._psu.output_on()
+
         elif new_state == ChargeState.ERROR:
             self._psu.output_off()
+
         return out
+
+    def _tick_periodic_chm(self, now: float) -> List[Action]:
+        if now >= self._next_chm_at:
+            return self._emit_chm_now()
+        return []
 
     def _emit_chm_now(self) -> List[Action]:
         chm = CHM(version_lo=1, version_mid=0, version_hi=0)
