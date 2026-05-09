@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+build/
+dist/
+release/
+*.spec
+.vscode/
+.idea/
+*.egg-info/
+.venv/
+.build_cache/
+.superpowers/

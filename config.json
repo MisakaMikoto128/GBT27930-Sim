@@ -1,0 +1,14 @@
+{
+  "device_name": "250kW Motor Controller",
+  "can_baud_rate": 500000,
+  "can_channel": 0,
+  "speed_max": 3000,
+  "speed_min_setpoint": 10,
+  "allow_negative_speed": false,
+  "heartbeat_interval_ms": 300,
+  "query_interval_ms": 100,
+  "rx_pump_interval_ms": 30,
+  "ui_refresh_interval_ms": 200,
+  "link_timeout_ms": 500,
+  "chart_window_seconds": 60
+}
