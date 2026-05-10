@@ -14,4 +14,6 @@ release/
 .superpowers/
 logs/*.log
 logs/*.csv
+logs/*.txt
+logs/*.events.log
 build_sign.pfx
