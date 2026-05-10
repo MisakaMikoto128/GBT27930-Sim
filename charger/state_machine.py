@@ -275,9 +275,15 @@ class ChargeStateMachine:
             # arriving repeatedly — a single CML is not enough.
             self._next_cml_at = self._clock()
             out.extend(self._emit_cml_now())
-            # CTS is *not* sent here — §11.2.2 says "after receiving BCP".
-            # It will start ticking when on_frame("BCP", ...) fires.
-            self._next_cts_at = float("inf")
+            # CTS: §11.2.2 *says* "after receiving BCP" but real-world BMSes
+            # frequently invert this — they will not send BCP until they have
+            # received at least one CTS. To avoid that chicken-and-egg
+            # deadlock we start CTS immediately on PARAM_CONFIG entry,
+            # continuing the 500 ms cadence the spec requires for CTS once
+            # it begins. (Spec violation by-the-letter, but matches what
+            # GB/T 27930 BMS implementations actually do in practice.)
+            self._next_cts_at = self._clock()
+            out.extend(self._emit_cts_now())
 
         elif new_state == ChargeState.PRECHARGE:
             target = self.session.bcp.current_battery_voltage_v

@@ -49,9 +49,11 @@ def test_recognition_timeout_5s_no_brm():
     assert sm.state == ChargeState.ERROR
 
 
-def test_brm_received_advances_to_param_config_and_emits_cml_only():
-    """§11.2.3 — CML is sent immediately after BRM. CTS is held until BCP
-    arrives (§11.2.2)."""
+def test_brm_received_advances_to_param_config_and_emits_cml_and_cts():
+    """§11.2.3 — CML is sent immediately after BRM. CTS is also sent
+    immediately (intentionally departing from §11.2.2's "after BCP" wording)
+    because real BMSes routinely refuse to emit BCP until they have seen
+    a CTS first — chicken-and-egg if we wait."""
     sm, _ = _new_sm()
     sm.start()
     sm.on_frame("BHM", BHM(max_battery_voltage_v=750.0))
@@ -60,7 +62,7 @@ def test_brm_received_advances_to_param_config_and_emits_cml_only():
     assert sm.state == ChargeState.PARAM_CONFIG
     sent_names = _names(actions)
     assert "CML" in sent_names
-    assert "CTS" not in sent_names           # CTS is sent only after BCP
+    assert "CTS" in sent_names
     assert sm.session.brm is brm
 
 
@@ -94,21 +96,24 @@ def test_cml_max_voltage_clamped_to_bhm():
     assert cml_send.payload[0] == 0x1C and cml_send.payload[1] == 0x11
 
 
-def test_cts_starts_500ms_after_bcp_received():
+def test_cts_emitted_periodically_at_500ms_in_param_config():
+    """CTS starts on PARAM_CONFIG entry (alongside CML) and re-emits every
+    500 ms until something else takes us out of the configuration phases."""
     sm, now = _new_sm()
     sm.start()
     sm.on_frame("BHM", BHM(max_battery_voltage_v=750.0))
-    sm.on_frame("BRM", _brm())
-    bcp = _bcp(target_v=200.0)
-    bcp_actions = sm.on_frame("BCP", bcp)
-    # BCP advances state to PRECHARGE, but does NOT itself emit CTS yet.
-    assert not any(isinstance(a, SendFrame) and a.name == "CTS"
-                   for a in bcp_actions)
-    # First tick after BCP fires CTS (we scheduled it for now()).
-    now[0] = 0.001
-    cts = [a for a in sm.tick(now[0])
-           if isinstance(a, SendFrame) and a.name == "CTS"]
-    assert len(cts) == 1
+    actions = sm.on_frame("BRM", _brm())     # initial CTS at t≈0
+    initial_cts = [a for a in actions
+                   if isinstance(a, SendFrame) and a.name == "CTS"]
+    assert len(initial_cts) == 1
+    now[0] = 0.499
+    cts_pre = [a for a in sm.tick(now[0])
+               if isinstance(a, SendFrame) and a.name == "CTS"]
+    assert cts_pre == []
+    now[0] = 0.501
+    cts_post = [a for a in sm.tick(now[0])
+                if isinstance(a, SendFrame) and a.name == "CTS"]
+    assert len(cts_post) == 1
 
 
 def test_bcp_received_advances_to_precharge_and_records_target_voltage():
