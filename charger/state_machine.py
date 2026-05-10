@@ -95,6 +95,9 @@ TIMEOUT_CHARGING_BCS_S = 1.0
 
 CHM_PERIOD_S = 0.250
 CCS_PERIOD_S = 0.050
+CML_PERIOD_S = 0.500     # §11.2.3 — CML "may also be sent periodically"
+CTS_PERIOD_S = 0.500     # §11.2.2 — CTS sent after BCP, every 500 ms
+CRO_PERIOD_S = 0.250     # §11.2.5 — CRO every 250 ms once ready
 
 # Reason codes carried in CST.reason_bits when entering STOP.
 # Placeholder values pending GB/T 27930-2015 Appendix verification.
@@ -118,6 +121,9 @@ class ChargeStateMachine:
         # periodic-frame schedulers (next-due time)
         self._next_chm_at = 0.0
         self._next_ccs_at = 0.0
+        self._next_cml_at = 0.0       # CML repeated every 500 ms once we know BHM
+        self._next_cts_at = 0.0       # CTS starts ticking after BCP arrives
+        self._next_cro_at = 0.0       # CRO starts after PRECHARGE stable
 
         # last-seen times for charging-phase watchdogs
         self._last_bcl_at = 0.0
@@ -172,19 +178,28 @@ class ChargeStateMachine:
                 actions.extend(self._enter(ChargeState.ERROR))
         elif self._state == ChargeState.PARAM_CONFIG:
             actions.extend(self._tick_periodic_chm(now))
+            actions.extend(self._tick_periodic_cml(now))
+            actions.extend(self._tick_periodic_cts(now))
             if (now - self._state_entered_at) > TIMEOUT_PARAM_CONFIG_S:
                 actions.append(Error("timeout", "no BCP within 5s"))
                 actions.extend(self._enter(ChargeState.ERROR))
         elif self._state == ChargeState.PRECHARGE:
             actions.extend(self._tick_periodic_chm(now))
+            actions.extend(self._tick_periodic_cml(now))
+            actions.extend(self._tick_periodic_cts(now))
             actions.extend(self._tick_precharge(now))
         elif self._state == ChargeState.READY:
             actions.extend(self._tick_periodic_chm(now))
+            actions.extend(self._tick_periodic_cml(now))
+            actions.extend(self._tick_periodic_cts(now))
+            actions.extend(self._tick_periodic_cro(now))
             if (now - self._state_entered_at) > TIMEOUT_READY_S:
                 actions.append(Error("timeout", "no BRO within 5s"))
                 actions.extend(self._enter(ChargeState.ERROR))
         elif self._state == ChargeState.CHARGING:
             actions.extend(self._tick_periodic_chm(now))
+            actions.extend(self._tick_periodic_cml(now))
+            actions.extend(self._tick_periodic_cts(now))
             actions.extend(self._tick_charging(now))
         return actions
 
@@ -204,6 +219,10 @@ class ChargeStateMachine:
             return self._maybe_advance(ChargeState.PARAM_CONFIG)
         if self._state == ChargeState.PARAM_CONFIG and name == "BCP":
             self.session.bcp = frame
+            # CTS only starts going out *after* we've seen BCP — §11.2.2.
+            # Schedule the first one for the next tick so it goes alongside
+            # the next CML emission instead of in the middle of a frame.
+            self._next_cts_at = self._clock()
             return self._maybe_advance(ChargeState.PRECHARGE)
         if self._state == ChargeState.READY and name == "BRO":
             if frame.ready == 0xAA:
@@ -251,25 +270,20 @@ class ChargeStateMachine:
             out.append(SendFrame("CRM", self._cfg.bms_addr, crm.to_bytes()))
 
         elif new_state == ChargeState.PARAM_CONFIG:
-            from datetime import datetime
-            t = datetime.now()
-            cts = CTS(year=t.year, month=t.month, day=t.day,
-                      hour=t.hour, minute=t.minute, second=t.second)
-            cml = CML(max_voltage_v=self._cfg.cml_max_voltage_v,
-                      min_voltage_v=self._cfg.cml_min_voltage_v,
-                      max_current_a=self._cfg.cml_max_current_a,
-                      min_current_a=self._cfg.cml_min_current_a)
-            out.append(SendFrame("CTS", self._cfg.bms_addr, cts.to_bytes()))
-            out.append(SendFrame("CML", self._cfg.bms_addr, cml.to_bytes()))
+            # Send CML immediately and start the 500 ms periodic emission.
+            # Per §11.2.3 some BMSes only progress to BCP once they see CML
+            # arriving repeatedly — a single CML is not enough.
+            self._next_cml_at = self._clock()
+            out.extend(self._emit_cml_now())
+            # CTS is *not* sent here — §11.2.2 says "after receiving BCP".
+            # It will start ticking when on_frame("BCP", ...) fires.
+            self._next_cts_at = float("inf")
 
         elif new_state == ChargeState.PRECHARGE:
             target = self.session.bcp.current_battery_voltage_v
             self._psu.set_voltage(target)
             self._psu.set_current_limit(self._cfg.precharge_current_limit_a)
             self._psu.output_on()
-            # Pre-seed the stable-since timer so sparse-tick tests work correctly.
-            # When the PSU exposes ramp_v_per_s we estimate when the voltage first
-            # entered the tolerance band; otherwise the timer starts on first tick.
             tol = self._cfg.precharge_tolerance_v
             if hasattr(self._psu, 'ramp_v_per_s'):
                 entry_v = max(0.0, target - tol)
@@ -278,10 +292,14 @@ class ChargeStateMachine:
                 )
             else:
                 self._precharge_stable_since = None
+            # CRO does not start firing until READY.
+            self._next_cro_at = float("inf")
 
         elif new_state == ChargeState.READY:
-            cro = CRO(ready=0xAA)
-            out.append(SendFrame("CRO", self._cfg.bms_addr, cro.to_bytes()))
+            # Send CRO once immediately, then keep emitting every 250 ms
+            # per §11.2.5 until BMS responds with BRO(0xAA).
+            self._next_cro_at = self._clock()
+            out.extend(self._emit_cro_now())
 
         elif new_state == ChargeState.CHARGING:
             self._next_ccs_at = self._clock()
@@ -304,9 +322,54 @@ class ChargeStateMachine:
         return []
 
     def _emit_chm_now(self) -> List[Action]:
+        # CHM payload locked to V1.0 of GB/T 27930 — captured BMS BRM also
+        # reports `01 00 00`. If the BMS instead announces V1.1 in its BRM,
+        # bump version_mid to 1 here.
         chm = CHM(version_lo=1, version_mid=0, version_hi=0)
         self._next_chm_at = self._clock() + CHM_PERIOD_S
         return [SendFrame("CHM", self._cfg.bms_addr, chm.to_bytes())]
+
+    def _tick_periodic_cml(self, now: float) -> List[Action]:
+        if now >= self._next_cml_at:
+            return self._emit_cml_now()
+        return []
+
+    def _emit_cml_now(self) -> List[Action]:
+        # Clamp the upper voltage we advertise to whatever BHM said the
+        # battery can take — some BMSes treat CML.max_voltage > BHM.max
+        # as a parameter mismatch and refuse to advance to BCP.
+        max_v = self._cfg.cml_max_voltage_v
+        if self.session.bms_max_voltage_v is not None:
+            max_v = min(max_v, self.session.bms_max_voltage_v)
+        cml = CML(max_voltage_v=max_v,
+                  min_voltage_v=self._cfg.cml_min_voltage_v,
+                  max_current_a=self._cfg.cml_max_current_a,
+                  min_current_a=self._cfg.cml_min_current_a)
+        self._next_cml_at = self._clock() + CML_PERIOD_S
+        return [SendFrame("CML", self._cfg.bms_addr, cml.to_bytes())]
+
+    def _tick_periodic_cts(self, now: float) -> List[Action]:
+        if now >= self._next_cts_at:
+            return self._emit_cts_now()
+        return []
+
+    def _emit_cts_now(self) -> List[Action]:
+        from datetime import datetime
+        t = datetime.now()
+        cts = CTS(year=t.year, month=t.month, day=t.day,
+                  hour=t.hour, minute=t.minute, second=t.second)
+        self._next_cts_at = self._clock() + CTS_PERIOD_S
+        return [SendFrame("CTS", self._cfg.bms_addr, cts.to_bytes())]
+
+    def _tick_periodic_cro(self, now: float) -> List[Action]:
+        if now >= self._next_cro_at:
+            return self._emit_cro_now()
+        return []
+
+    def _emit_cro_now(self) -> List[Action]:
+        cro = CRO(ready=0xAA)
+        self._next_cro_at = self._clock() + CRO_PERIOD_S
+        return [SendFrame("CRO", self._cfg.bms_addr, cro.to_bytes())]
 
     def _tick_precharge(self, now: float) -> List[Action]:
         out: List[Action] = []

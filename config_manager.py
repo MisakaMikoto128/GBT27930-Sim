@@ -24,10 +24,10 @@ class ChargerConfig:
     precharge_tolerance_v: float = 10.0
     precharge_stable_ms: int = 500
     # When true, opening the CAN bus also kicks the state machine into
-    # HANDSHAKE so CHM starts going out immediately. Disable for raw-wire
-    # capture mode where you want to inspect BMS traffic without injecting
-    # any frames yourself.
-    auto_start_on_open: bool = True
+    # HANDSHAKE so CHM starts going out immediately. Operator preference
+    # is to keep this OFF by default — they want to see the bus before
+    # injecting anything, then click 开始 / 发 CHM explicitly.
+    auto_start_on_open: bool = False
 
 
 @dataclass

@@ -49,7 +49,9 @@ def test_recognition_timeout_5s_no_brm():
     assert sm.state == ChargeState.ERROR
 
 
-def test_brm_received_advances_to_param_config_and_emits_cts_cml():
+def test_brm_received_advances_to_param_config_and_emits_cml_only():
+    """§11.2.3 — CML is sent immediately after BRM. CTS is held until BCP
+    arrives (§11.2.2)."""
     sm, _ = _new_sm()
     sm.start()
     sm.on_frame("BHM", BHM(max_battery_voltage_v=750.0))
@@ -57,8 +59,56 @@ def test_brm_received_advances_to_param_config_and_emits_cts_cml():
     actions = sm.on_frame("BRM", brm)
     assert sm.state == ChargeState.PARAM_CONFIG
     sent_names = _names(actions)
-    assert "CTS" in sent_names and "CML" in sent_names
+    assert "CML" in sent_names
+    assert "CTS" not in sent_names           # CTS is sent only after BCP
     assert sm.session.brm is brm
+
+
+def test_cml_emitted_periodically_at_500ms_in_param_config():
+    """§11.2.3 — some BMSes only progress when CML keeps coming."""
+    sm, now = _new_sm()
+    sm.start()
+    sm.on_frame("BHM", BHM(max_battery_voltage_v=750.0))
+    sm.on_frame("BRM", _brm())                # initial CML at t≈0
+    now[0] = 0.499
+    cml_pre = [a for a in sm.tick(now[0])
+               if isinstance(a, SendFrame) and a.name == "CML"]
+    assert cml_pre == []
+    now[0] = 0.501
+    cml_post = [a for a in sm.tick(now[0])
+                if isinstance(a, SendFrame) and a.name == "CML"]
+    assert len(cml_post) == 1
+
+
+def test_cml_max_voltage_clamped_to_bhm():
+    """If BHM caps at 438 V, CML.max_voltage must not advertise 750 V."""
+    now = [0.0]
+    psu = MockPowerSupply(ramp_v_per_s=200.0, clock=lambda: now[0])
+    cfg = ChargerConfig()                     # default cml_max_voltage_v = 750
+    sm = ChargeStateMachine(psu=psu, config=cfg, clock=lambda: now[0])
+    sm.start()
+    sm.on_frame("BHM", BHM(max_battery_voltage_v=438.0))
+    actions = sm.on_frame("BRM", _brm())
+    cml_send = [a for a in actions if isinstance(a, SendFrame) and a.name == "CML"][0]
+    # bytes 0-1 little-endian @ 0.1 V → 438.0 V raw = 4380 = 0x111C
+    assert cml_send.payload[0] == 0x1C and cml_send.payload[1] == 0x11
+
+
+def test_cts_starts_500ms_after_bcp_received():
+    sm, now = _new_sm()
+    sm.start()
+    sm.on_frame("BHM", BHM(max_battery_voltage_v=750.0))
+    sm.on_frame("BRM", _brm())
+    bcp = _bcp(target_v=200.0)
+    bcp_actions = sm.on_frame("BCP", bcp)
+    # BCP advances state to PRECHARGE, but does NOT itself emit CTS yet.
+    assert not any(isinstance(a, SendFrame) and a.name == "CTS"
+                   for a in bcp_actions)
+    # First tick after BCP fires CTS (we scheduled it for now()).
+    now[0] = 0.001
+    cts = [a for a in sm.tick(now[0])
+           if isinstance(a, SendFrame) and a.name == "CTS"]
+    assert len(cts) == 1
 
 
 def test_bcp_received_advances_to_precharge_and_records_target_voltage():
