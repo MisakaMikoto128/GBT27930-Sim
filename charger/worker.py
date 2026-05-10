@@ -211,5 +211,8 @@ class ChargingWorker(QThread):
             return "TP.CM", pgn, ""
         if pgn == PGN_TP_DT:
             return "TP.DT", pgn, ""
-        name = PGN_TO_NAME.get(pgn, "UNKNOWN")
+        # Genuinely-unknown PGN: surface the hex so the operator can look it
+        # up in GB/T 27930 §11 (or in a vendor extension table) rather than
+        # seeing a nondescript "UNKNOWN" tag.
+        name = PGN_TO_NAME.get(pgn, f"PGN_0x{pgn:06X}")
         return name, pgn, ""

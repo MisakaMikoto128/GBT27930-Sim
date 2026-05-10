@@ -2,7 +2,8 @@ import random
 
 from charger.protocol import (
     CHM, CRM, BHM, BRM, CTS, CML, CRO, BRO, BCP,
-    BCL, CCS, BCS, BST, CST, FRAME_CLASSES,
+    BCL, CCS, BCS, BSM, BMV, BMT, BSP, BST,
+    BSD, CSD, BEM, CEM, CST, FRAME_CLASSES,
 )
 
 
@@ -97,9 +98,70 @@ def test_brm_round_trip_with_evin_and_software_version():
 
 
 def test_frame_classes_registry_complete():
+    """All 22 application messages from GB/T 27930-2015 §11."""
     assert set(FRAME_CLASSES.keys()) == {
         "CHM", "CRM", "BHM", "BRM", "CTS", "CML", "CRO", "BRO", "BCP",
-        "BCL", "CCS", "BCS", "BST", "CST"}
+        "BCL", "CCS", "BCS", "BSM", "BMV", "BMT", "BSP", "BST",
+        "BSD", "CSD", "BEM", "CEM", "CST"}
+
+
+def test_bsd_round_trip_matches_bms_log():
+    """User-reported BSD frame: 2E 48 01 48 01 48 4A FF (last byte = CAN pad)."""
+    raw = bytes([0x2E, 0x48, 0x01, 0x48, 0x01, 0x48, 0x4A, 0xFF])
+    out = BSD.from_bytes(raw)
+    assert out.stop_soc == 0x2E                       # 46%
+    assert abs(out.min_cell_voltage_v - 3.28) < 0.005
+    assert abs(out.max_cell_voltage_v - 3.28) < 0.005
+    assert out.min_temp_c == 0x48 - 50                # 22°C
+    assert out.max_temp_c == 0x4A - 50                # 24°C
+
+
+def test_bsm_round_trip():
+    f = BSM(max_cell_voltage_no=42, max_cell_temp_c=35.0,
+            max_temp_probe_no=3, min_cell_temp_c=20.0,
+            min_temp_probe_no=7,
+            status_bits_1=0x00, status_bits_2=0x40)   # charge_allow=01
+    out = BSM.from_bytes(f.to_bytes())
+    assert out.max_cell_voltage_no == 42
+    assert out.max_cell_temp_c == 35.0
+    assert out.min_temp_probe_no == 7
+
+
+def test_csd_round_trip():
+    f = CSD(charge_time_min=125, output_energy_kwh=42.5,
+            charger_sn=0xDEADBEEF)
+    out = CSD.from_bytes(f.to_bytes())
+    assert out.charge_time_min == 125
+    assert abs(out.output_energy_kwh - 42.5) < 0.05
+    assert out.charger_sn == 0xDEADBEEF
+
+
+def test_bmv_packed_cell_array():
+    """BMV cells are 12-bit voltage + 4-bit group, little-endian."""
+    f = BMV(cells=[(0, 3.30), (0, 3.31), (1, 3.29)])
+    data = f.to_bytes()
+    assert len(data) == 6
+    out = BMV.from_bytes(data)
+    assert len(out.cells) == 3
+    assert out.cells[0][0] == 0 and abs(out.cells[0][1] - 3.30) < 0.005
+    assert out.cells[2][0] == 1 and abs(out.cells[2][1] - 3.29) < 0.005
+
+
+def test_bmt_temperature_array():
+    f = BMT(temps_c=[20.0, 21.0, 22.0, 23.0])
+    data = f.to_bytes()
+    assert data == bytes([70, 71, 72, 73])             # raw = °C + 50
+    out = BMT.from_bytes(data)
+    assert out.temps_c == [20.0, 21.0, 22.0, 23.0]
+
+
+def test_bem_cem_round_trip():
+    bem = BEM(crm_timeout_bits=0x05, cml_cro_bits=0x00,
+              ccs_cst_bits=0x00, csd_reserved_bits=0xFC)
+    assert BEM.from_bytes(bem.to_bytes()).crm_timeout_bits == 0x05
+    cem = CEM(brm_bits=0xFC, bcp_bro_bits=0x00,
+              bcs_bcl_bst_bits=0x00, bsd_bsm_bits=0xFC)
+    assert CEM.from_bytes(cem.to_bytes()).brm_bits == 0xFC
 
 
 def test_random_round_trip_bcl_1000():

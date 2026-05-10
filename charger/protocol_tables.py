@@ -35,8 +35,16 @@ PGN_CRO = 0x000A00          # §11.2.5   charger ready              PF=0x0A
 PGN_BCL = 0x001000          # §11.3.1   BMS charge demand          PF=0x10
 PGN_BCS = 0x001100          # §11.3.2   BMS charge status (multi)  PF=0x11
 PGN_CCS = 0x001200          # §11.3.3   charger charge status      PF=0x12
+PGN_BSM = 0x001300          # §11.3.4   BMS battery status info    PF=0x13
+PGN_BMV = 0x001500          # §11.3.5   single-cell voltages (multi) PF=0x15
+PGN_BMT = 0x001600          # §11.3.6   battery temperatures (multi) PF=0x16
+PGN_BSP = 0x001700          # §11.3.7   battery reserved bytes     PF=0x17
 PGN_BST = 0x001900          # §11.3.8   BMS stop request           PF=0x19
 PGN_CST = 0x001A00          # §11.3.9   charger stop reply         PF=0x1A
+PGN_BSD = 0x001C00          # §11.4.1   vehicle charge stats       PF=0x1C
+PGN_CSD = 0x001D00          # §11.4.2   charger charge stats       PF=0x1D
+PGN_BEM = 0x001E00          # §11.5.1   BMS error report           PF=0x1E
+PGN_CEM = 0x001F00          # §11.5.2   charger error report       PF=0x1F
 
 # ---------------------------------------------------------------------------
 # J1939 transport protocol PGNs (§7.5)
@@ -128,7 +136,17 @@ FRAME_LENGTHS: Dict[str, int] = {
     "BRO": 1,        # §11.2.4
     "BCL": 5,        # §11.3.1
     "BCS": 9,        # §11.3.2 (multi-frame; 9 > 8 ⇒ TP.BAM)
+    "BSM": 7,        # §11.3.4
+    "BMV": 2,        # §11.3.5 minimum (variable up to 512; multi-frame)
+    "BMT": 1,        # §11.3.6 minimum (variable up to 128; multi-frame)
+    "BSP": 16,       # §11.3.7 (multi-frame)
     "BST": 4,        # §11.3.8
+    "BSD": 7,        # §11.4.1
+    "BEM": 4,        # §11.5.1
+
+    # charger → BMS (additional)
+    "CSD": 8,        # §11.4.2
+    "CEM": 4,        # §11.5.2
 }
 
 
@@ -203,10 +221,51 @@ FRAME_SPECS: Dict[str, List[FieldSpec]] = {
         FieldSpec("charge_mode",      4, 1),  # 0x01=CV, 0x02=CC
     ],
     "BCS": [],   # §11.3.2 SPN3077 packed cell voltage handled in BCS class
+    "BSM": [
+        # §11.3.4: cell V/temp markers + 2 status bytes (4×2-bit each).
+        FieldSpec("max_cell_voltage_no",  0, 1),                    # SPN3085 1..256
+        FieldSpec("max_cell_temp_c",      1, 1, bias=-50.0,  unit="C"),
+        FieldSpec("max_temp_probe_no",    2, 1),
+        FieldSpec("min_cell_temp_c",      3, 1, bias=-50.0,  unit="C"),
+        FieldSpec("min_temp_probe_no",    4, 1),
+        FieldSpec("status_bits_1",        5, 1),                    # SPN3090..3093
+        FieldSpec("status_bits_2",        6, 1),                    # SPN3094..3096
+    ],
+    "BMV": [],   # §11.3.5 variable-length packed cell array, custom class
+    "BMT": [],   # §11.3.6 variable-length temperature array, custom class
+    "BSP": [],   # §11.3.7 reserved bytes, custom class
     "BST": [
         # §11.3.8: 1+2+1 byte bitmap.
         FieldSpec("reason_bits", 0, 1),
         FieldSpec("fault_bits",  1, 2),
         FieldSpec("error_bits",  3, 1),
+    ],
+    "BSD": [
+        # §11.4.1: charge-end statistics from the vehicle.
+        FieldSpec("stop_soc",            0, 1, unit="%"),
+        FieldSpec("min_cell_voltage_v",  1, 2, scale=0.01,            unit="V"),
+        FieldSpec("max_cell_voltage_v",  3, 2, scale=0.01,            unit="V"),
+        FieldSpec("min_temp_c",          5, 1,            bias=-50.0, unit="C"),
+        FieldSpec("max_temp_c",          6, 1,            bias=-50.0, unit="C"),
+    ],
+    "CSD": [
+        # §11.4.2: charge-end statistics from the charger.
+        FieldSpec("charge_time_min",     0, 2,                        unit="min"),
+        FieldSpec("output_energy_kwh",   2, 2, scale=0.1,             unit="kWh"),
+        FieldSpec("charger_sn",          4, 4),                       # opaque ID
+    ],
+    "BEM": [
+        # §11.5.1: 4 × 1-byte bitmaps, each holding 2..4 × 2-bit timeout flags.
+        FieldSpec("crm_timeout_bits",    0, 1),  # SPN3901+3902
+        FieldSpec("cml_cro_bits",        1, 1),  # SPN3903+3904
+        FieldSpec("ccs_cst_bits",        2, 1),  # SPN3905+3906
+        FieldSpec("csd_reserved_bits",   3, 1),  # SPN3907 + reserved
+    ],
+    "CEM": [
+        # §11.5.2: 4 × 1-byte bitmaps, charger-side timeout flags.
+        FieldSpec("brm_bits",            0, 1),  # SPN3921 (only)
+        FieldSpec("bcp_bro_bits",        1, 1),  # SPN3922+3923
+        FieldSpec("bcs_bcl_bst_bits",    2, 1),  # SPN3924+3925+3926
+        FieldSpec("bsd_bsm_bits",        3, 1),  # SPN3927+3928
     ],
 }

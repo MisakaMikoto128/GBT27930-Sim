@@ -24,7 +24,9 @@ from charger.protocol_tables import (
     FieldSpec, FRAME_SPECS, FRAME_LENGTHS,
     PGN_CHM, PGN_CRM, PGN_BHM, PGN_BRM,
     PGN_CTS, PGN_CML, PGN_CRO, PGN_BRO, PGN_BCP,
-    PGN_BCL, PGN_CCS, PGN_BCS, PGN_BST, PGN_CST,
+    PGN_BCL, PGN_CCS, PGN_BCS, PGN_BSM, PGN_BMV,
+    PGN_BMT, PGN_BSP, PGN_BST, PGN_CST,
+    PGN_BSD, PGN_CSD, PGN_BEM, PGN_CEM,
     pack_fields, unpack_fields,
 )
 
@@ -117,6 +119,34 @@ BST = _frame_class("BST", PGN_BST, [
 
 CST = _frame_class("CST", PGN_CST, [
     ("reason_bits", int), ("fault_bits", int), ("error_bits", int),
+])
+
+BSM = _frame_class("BSM", PGN_BSM, [
+    ("max_cell_voltage_no", int), ("max_cell_temp_c", float),
+    ("max_temp_probe_no", int),   ("min_cell_temp_c", float),
+    ("min_temp_probe_no", int),
+    ("status_bits_1", int), ("status_bits_2", int),
+])
+
+BSD = _frame_class("BSD", PGN_BSD, [
+    ("stop_soc", int),
+    ("min_cell_voltage_v", float), ("max_cell_voltage_v", float),
+    ("min_temp_c", float), ("max_temp_c", float),
+])
+
+CSD = _frame_class("CSD", PGN_CSD, [
+    ("charge_time_min", int), ("output_energy_kwh", float),
+    ("charger_sn", int),
+])
+
+BEM = _frame_class("BEM", PGN_BEM, [
+    ("crm_timeout_bits", int), ("cml_cro_bits", int),
+    ("ccs_cst_bits", int), ("csd_reserved_bits", int),
+])
+
+CEM = _frame_class("CEM", PGN_CEM, [
+    ("brm_bits", int), ("bcp_bro_bits", int),
+    ("bcs_bcl_bst_bits", int), ("bsd_bsm_bits", int),
 ])
 
 
@@ -289,10 +319,83 @@ class BRM(Frame):
         )
 
 
+@dataclass
+class BMV(Frame):
+    """§11.3.5 single-cell voltages — variable length, multi-frame.
+
+    Each 2-byte slot packs SPN3101..3356: bits 0..11 = cell voltage @ 0.01 V,
+    bits 12..15 = pack/group number.  cells holds (group_no, voltage_v) tuples.
+    """
+    cells: list = None    # list[tuple[int, float]]
+    name: ClassVar[str] = "BMV"
+    pgn: ClassVar[int] = PGN_BMV
+    payload_len: ClassVar[int] = 0       # variable
+    spec: ClassVar[List[FieldSpec]] = []
+
+    def __post_init__(self):
+        if self.cells is None:
+            self.cells = []
+
+    def to_bytes(self) -> bytes:
+        out = bytearray()
+        for group, voltage in self.cells:
+            cell_raw = int(round(voltage / 0.01)) & 0xFFF
+            packed = ((group & 0xF) << 12) | cell_raw
+            out += packed.to_bytes(2, "little")
+        return bytes(out)
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> "BMV":
+        cells = []
+        for i in range(0, len(data) - (len(data) % 2), 2):
+            packed = int.from_bytes(data[i:i + 2], "little")
+            cells.append(((packed >> 12) & 0xF, (packed & 0xFFF) * 0.01))
+        return cls(cells=cells)
+
+
+@dataclass
+class BMT(Frame):
+    """§11.3.6 battery temperatures — 1 byte per probe (°C, bias -50)."""
+    temps_c: list = None     # list[float]
+    name: ClassVar[str] = "BMT"
+    pgn: ClassVar[int] = PGN_BMT
+    payload_len: ClassVar[int] = 0       # variable
+    spec: ClassVar[List[FieldSpec]] = []
+
+    def __post_init__(self):
+        if self.temps_c is None:
+            self.temps_c = []
+
+    def to_bytes(self) -> bytes:
+        return bytes((int(round(t + 50.0)) & 0xFF) for t in self.temps_c)
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> "BMT":
+        return cls(temps_c=[b - 50.0 for b in data])
+
+
+@dataclass
+class BSP(Frame):
+    """§11.3.7 battery reserved bytes — opaque blob (private stations only)."""
+    reserved: bytes = b""
+    name: ClassVar[str] = "BSP"
+    pgn: ClassVar[int] = PGN_BSP
+    payload_len: ClassVar[int] = 16
+    spec: ClassVar[List[FieldSpec]] = []
+
+    def to_bytes(self) -> bytes:
+        return self.reserved.ljust(self.payload_len, b"\xFF")[:self.payload_len]
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> "BSP":
+        return cls(reserved=bytes(data))
+
+
 FRAME_CLASSES: Dict[str, Type[Frame]] = {
     cls.name: cls for cls in (
         CHM, CRM, BHM, BRM, CTS, CML, CRO, BRO, BCP,
-        BCL, CCS, BCS, BST, CST)
+        BCL, CCS, BCS, BSM, BMV, BMT, BSP, BST,
+        BSD, CSD, BEM, CEM, CST)
 }
 
 PGN_TO_NAME: Dict[int, str] = {cls.pgn: cls.name for cls in FRAME_CLASSES.values()}
