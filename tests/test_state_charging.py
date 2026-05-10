@@ -61,30 +61,46 @@ def test_bcl_received_drives_psu_to_demanded_voltage_and_current():
     assert psu._current_limit_a == 120.0
 
 
-def test_bcs_lost_for_more_than_1s_raises_timeout_error():
+def test_bcs_lost_for_more_than_watchdog_raises_timeout_error():
+    """Watchdog is now 2.5 s (loosened from 1.0 s after observing real BMSes
+    with brief ~1 s stalls)."""
     sm, now, psu = _drive_to_charging()
     sm.on_frame("BCS", _bcs())
     sm.on_frame("BCL", _bcl())
-    now[0] += 1.001
+    now[0] += 2.501
     actions = sm.tick(now[0])
     errs = [a for a in actions if isinstance(a, Error)]
     assert any("BCS" in e.detail for e in errs)
     assert sm.state == ChargeState.ERROR
 
 
-def test_bcl_lost_for_more_than_1s_raises_timeout_error():
+def test_bcl_lost_for_more_than_watchdog_raises_timeout_error():
     sm, now, psu = _drive_to_charging()
     sm.on_frame("BCL", _bcl())
     sm.on_frame("BCS", _bcs())
     # send periodic BCS to keep that watchdog fed
-    for _ in range(20):
+    for _ in range(50):
         now[0] += 0.05
         sm.on_frame("BCS", _bcs())
         sm.tick(now[0])
-    now[0] += 1.001                                  # but BCL was lost since t=0
+    now[0] += 2.501                                  # but BCL was lost since t=0
     actions = sm.tick(now[0])
     errs = [a for a in actions if isinstance(a, Error)]
     assert any("BCL" in e.detail for e in errs)
+
+
+def test_brief_1_second_bcs_stall_does_not_trip_watchdog():
+    """Regression: real BMS in logs/frame_log_20260510_144927.txt had a
+    1031 ms BCS gap that the old 1.0 s watchdog mis-killed. New 2.5 s
+    watchdog must tolerate it."""
+    sm, now, psu = _drive_to_charging()
+    sm.on_frame("BCL", _bcl())
+    sm.on_frame("BCS", _bcs())
+    now[0] += 1.05                                   # ~1 s stall, like real log
+    sm.on_frame("BCS", _bcs())                       # BMS recovers
+    actions = sm.tick(now[0])
+    assert sm.state == ChargeState.CHARGING
+    assert not any(isinstance(a, Error) for a in actions)
 
 
 def test_overcurrent_three_consecutive_bcs_above_110pct_goes_to_stop():

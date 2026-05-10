@@ -48,12 +48,12 @@ def test_clear_removes_everything(qapp):
 
 def test_collapse_periodic_skips_unchanged_periodic_frames(qapp):
     m = FrameLogModel(capacity=100, collapse_periodic=True)
-    m.append(_entry(0.0, "BCS"))
-    m.append(_entry(0.05, "BCS"))     # identical raw -> collapsed
-    m.append(_entry(0.10, "BCS"))     # identical raw -> collapsed
+    m.append(_entry(0.0, "BCL"))
+    m.append(_entry(0.05, "BCL"))     # identical raw -> collapsed
+    m.append(_entry(0.10, "BCL"))     # identical raw -> collapsed
     assert m.rowCount() == 1
     # Different raw -> kept
     diff = FrameLogEntry(timestamp=0.15, direction="RX", can_id=0,
-                         pgn=0x001E13, name="BCS", raw=b"\x01" * 8, summary="")
+                         pgn=0x001E13, name="BCL", raw=b"\x01" * 8, summary="")
     m.append(diff)
     assert m.rowCount() == 2

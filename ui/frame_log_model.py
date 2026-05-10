@@ -8,7 +8,11 @@ from charger.worker import FrameLogEntry
 
 
 COLUMNS = ("时间", "方向", "PGN", "名称", "原始字节", "摘要")
-PERIODIC_NAMES = {"CHM", "CCS", "BCL", "BCS"}
+# Frames whose bytes stay identical for long stretches in the steady state
+# (so collapsing duplicates makes the log readable). CCS is intentionally
+# NOT here: voltage/current/time-in-minutes all evolve, and dropping the
+# repeats made it look like CCS had stopped firing when it hadn't.
+PERIODIC_NAMES = {"CHM", "BCL"}
 
 
 class FrameLogModel(QAbstractTableModel):

@@ -94,8 +94,13 @@ TIMEOUT_RECOGNITION_S  = 5.0
 TIMEOUT_PARAM_CONFIG_S = 5.0
 TIMEOUT_PRECHARGE_S    = 10.0
 TIMEOUT_READY_S        = 5.0
-TIMEOUT_CHARGING_BCL_S = 1.0
-TIMEOUT_CHARGING_BCS_S = 1.0
+# §11.3.1/§11.3.2 nominal cadence is 50 ms (BCL) / 250 ms (BCS); the spec's
+# "1 s" for "loss of message" is the absolute floor. Real BMSes routinely have
+# brief stalls (we observed a ~1 s BCS gap on a healthy session — see
+# logs/frame_log_20260510_144927.txt). 2.5 s gives ten BCS slots / fifty BCL
+# slots of headroom before we declare a watchdog kill.
+TIMEOUT_CHARGING_BCL_S = 2.5
+TIMEOUT_CHARGING_BCS_S = 2.5
 
 CHM_PERIOD_S = 0.250
 CRM_PERIOD_S = 0.250     # §11.1.3 — CRM every 250 ms once handshake done
