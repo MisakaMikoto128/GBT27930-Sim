@@ -1,6 +1,16 @@
-"""J1939 transport-protocol BAM sender + receiver.
+"""J1939 transport-protocol BAM + CMDT receiver and BAM sender.
 
-Connection-mode (CMDT) is not implemented; GB/T 27930 uses BAM for BRM/BCP.
+GB/T 27930 BMSes vary: some use BAM for BRM/BCP/BCS, others use CMDT
+(Connection Mode, peer-to-peer with handshake). This implementation
+receives both. The charger only initiates BAM for outgoing multi-frame
+messages — it never initiates CMDT itself.
+
+CMDT receive sequence (charger as responder):
+    BMS  → charger : TP.CM RTS    (control=16, total_len, n_packets, max_per_cts, PGN)
+    charger → BMS  : TP.CM CTS    (control=17, n_packets, next_seq, FF FF, PGN)
+    BMS  → charger : TP.DT × n    (sequential 1..n)
+    charger → BMS  : TP.CM EOMACK (control=19, total_len, n_packets, FF, PGN)
+
 Single-thread use; called from ChargingWorker only.
 """
 from __future__ import annotations
@@ -11,7 +21,8 @@ from typing import Callable, Deque, Dict, Optional
 
 from charger.can_bus import encode_29bit_id, decode_29bit_id
 from charger.protocol_tables import (
-    PGN_TP_CM, PGN_TP_DT, TP_CM_BAM,
+    PGN_TP_CM, PGN_TP_DT,
+    TP_CM_RTS, TP_CM_CTS, TP_CM_EOM_ACK, TP_CM_BAM, TP_CM_ABORT,
 )
 
 
@@ -30,13 +41,15 @@ class _OutgoingBam:
 
 
 @dataclass
-class _IncomingBam:
+class _IncomingSession:
     pgn: int
     total_len: int
     n_packets: int
     expected_seq: int = 1
     chunks: list = field(default_factory=list)
     deadline: float = 0.0
+    is_cmdt: bool = False              # True ⇒ owe CTS / EOM_ACK to peer
+    peer_addr: int = 0xFF              # source addr of BMS for CMDT replies
 
 
 class J1939Transport:
@@ -53,14 +66,13 @@ class J1939Transport:
         self._rx_timeout = rx_timeout_s
 
         self._tx_queue: Deque[_OutgoingBam] = deque()
-        self._rx_state: Dict[int, "_IncomingBam"] = {}   # keyed by src
+        self._rx_state: Dict[int, _IncomingSession] = {}   # keyed by src
 
     # -- send ---------------------------------------------------------------
 
     def send_pgn(self, pgn: int, dst: int, payload: bytes) -> None:
         if len(payload) <= 8:
             cid = encode_29bit_id(self._priority, pgn, dst, self._src)
-            # pad to 8 bytes for fixed-length CAN frame
             data = payload.ljust(8, b"\xFF")
             self._send_can(cid, data)
             return
@@ -78,7 +90,6 @@ class J1939Transport:
         ])
         cm_id = encode_29bit_id(self._priority, PGN_TP_CM, 0xFF, self._src)
         self._send_can(cm_id, cm)
-        # enqueue DTs
         bam = _OutgoingBam(pgn=pgn, dst=dst, payload=payload,
                            next_send_at=self._clock() + self._dt_interval)
         self._tx_queue.append(bam)
@@ -95,10 +106,18 @@ class J1939Transport:
                 self._tx_queue.popleft()
             else:
                 bam.next_send_at = now + self._dt_interval
-        # reap stale RX sessions
+        # reap stale RX sessions; for CMDT also send an Abort to the peer
         stale = [src for src, s in self._rx_state.items() if now > s.deadline]
         for src in stale:
-            self._rx_state.pop(src, None)
+            sess = self._rx_state.pop(src)
+            if sess.is_cmdt:
+                self._send_tp_cm(sess.peer_addr, TP_CM_ABORT, [
+                    1,                                  # connection abort reason
+                    0xFF, 0xFF, 0xFF,
+                    sess.pgn & 0xFF,
+                    (sess.pgn >> 8) & 0xFF,
+                    (sess.pgn >> 16) & 0xFF,
+                ])
 
     def _send_dt_packet(self, bam: _OutgoingBam) -> None:
         seq = bam.next_seq
@@ -114,27 +133,42 @@ class J1939Transport:
     def on_can_frame(self, cid: int, data: bytes) -> None:
         prio, pgn, dst, src = decode_29bit_id(cid)
 
-        # TP.CM (start of BAM session)
-        if pgn == PGN_TP_CM and len(data) >= 8 and data[0] == TP_CM_BAM:
-            total_len = data[1] | (data[2] << 8)
-            n_packets = data[3]
-            embedded_pgn = data[5] | (data[6] << 8) | (data[7] << 16)
-            self._rx_state[src] = _IncomingBam(
-                pgn=embedded_pgn,
-                total_len=total_len,
-                n_packets=n_packets,
-                deadline=self._clock() + self._rx_timeout,
-            )
+        # ---- TP.CM dispatch (BAM start, CMDT RTS, abort, ...) ----
+        if pgn == PGN_TP_CM and len(data) >= 8:
+            ctrl = data[0]
+            if ctrl == TP_CM_BAM:
+                self._begin_session(src, data, is_cmdt=False)
+                return
+            if ctrl == TP_CM_RTS:
+                self._begin_session(src, data, is_cmdt=True)
+                return
+            if ctrl == TP_CM_ABORT:
+                # Peer told us to abort whatever session was running.
+                self._rx_state.pop(src, None)
+                return
+            if ctrl in (TP_CM_CTS, TP_CM_EOM_ACK):
+                # Charger never originates CMDT itself, so ACKs from peer
+                # are ignored — no-op.
+                return
             return
 
-        # TP.DT (data fragment)
+        # ---- TP.DT data fragment ----
         if pgn == PGN_TP_DT:
             sess = self._rx_state.get(src)
             if sess is None:
                 return                                  # stray DT, ignore
             seq = data[0]
             if seq != sess.expected_seq:
-                # out-of-order or duplicate -> abort session
+                # Out-of-order. For CMDT abort the connection so the peer
+                # restarts cleanly; for BAM just drop the session silently.
+                if sess.is_cmdt:
+                    self._send_tp_cm(sess.peer_addr, TP_CM_ABORT, [
+                        2,                              # bad sequence number
+                        0xFF, 0xFF, 0xFF,
+                        sess.pgn & 0xFF,
+                        (sess.pgn >> 8) & 0xFF,
+                        (sess.pgn >> 16) & 0xFF,
+                    ])
                 self._rx_state.pop(src, None)
                 return
             sess.chunks.append(bytes(data[1:8]))
@@ -143,10 +177,54 @@ class J1939Transport:
             if seq == sess.n_packets:
                 full = b"".join(sess.chunks)[: sess.total_len]
                 self._rx_state.pop(src, None)
+                if sess.is_cmdt:
+                    # End of message acknowledgment back to the BMS.
+                    self._send_tp_cm(sess.peer_addr, TP_CM_EOM_ACK, [
+                        sess.total_len & 0xFF,
+                        (sess.total_len >> 8) & 0xFF,
+                        sess.n_packets,
+                        0xFF,
+                        sess.pgn & 0xFF,
+                        (sess.pgn >> 8) & 0xFF,
+                        (sess.pgn >> 16) & 0xFF,
+                    ])
                 if self._on_pgn_complete:
                     self._on_pgn_complete(sess.pgn, src, full)
             return
 
-        # Single-frame PGN: hand straight to callback (>0 payload, <=8 bytes)
+        # Single-frame PGN: hand straight to callback (≤8 bytes payload).
         if self._on_pgn_complete:
             self._on_pgn_complete(pgn, src, bytes(data))
+
+    # -- internal helpers ---------------------------------------------------
+
+    def _begin_session(self, src: int, data: bytes, *, is_cmdt: bool) -> None:
+        total_len = data[1] | (data[2] << 8)
+        n_packets = data[3]
+        embedded_pgn = data[5] | (data[6] << 8) | (data[7] << 16)
+        self._rx_state[src] = _IncomingSession(
+            pgn=embedded_pgn,
+            total_len=total_len,
+            n_packets=n_packets,
+            deadline=self._clock() + self._rx_timeout,
+            is_cmdt=is_cmdt,
+            peer_addr=src,
+        )
+        if is_cmdt:
+            # Reply CTS: "send all n packets starting at seq 1".
+            self._send_tp_cm(src, TP_CM_CTS, [
+                n_packets,                              # max packets we can take
+                1,                                      # next seq we expect
+                0xFF, 0xFF,                             # reserved
+                embedded_pgn & 0xFF,
+                (embedded_pgn >> 8) & 0xFF,
+                (embedded_pgn >> 16) & 0xFF,
+            ])
+
+    def _send_tp_cm(self, dst: int, ctrl: int, body_after_ctrl: list) -> None:
+        """Build an 8-byte TP.CM frame and send it to the given peer."""
+        payload = bytes([ctrl]) + bytes(body_after_ctrl)
+        if len(payload) < 8:
+            payload = payload.ljust(8, b"\xFF")
+        cid = encode_29bit_id(self._priority, PGN_TP_CM, dst, self._src)
+        self._send_can(cid, payload)

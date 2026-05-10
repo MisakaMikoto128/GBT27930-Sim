@@ -52,8 +52,12 @@ PGN_CEM = 0x001F00          # §11.5.2   charger error report       PF=0x1F
 PGN_TP_CM = 0x00EC00         # connection management
 PGN_TP_DT = 0x00EB00         # data transfer
 
-# TP.CM control byte (§7.5): 32 = BAM (broadcast).  CMDT not implemented.
-TP_CM_BAM = 32
+# TP.CM control bytes (§7.5 / SAE J1939-21).
+TP_CM_RTS     = 16    # destination-specific request to send (CMDT initiator)
+TP_CM_CTS     = 17    # clear to send (CMDT responder)
+TP_CM_EOM_ACK = 19    # end-of-message acknowledgment (CMDT responder)
+TP_CM_BAM     = 32    # broadcast announce
+TP_CM_ABORT   = 255   # connection abort (either party)
 
 # Per §8.7 unused / undefined bits and bytes are filled with `1`.
 PAD = 0xFF
