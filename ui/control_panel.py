@@ -29,7 +29,10 @@ class ControlPanel(QFrame):
         v = QVBoxLayout(self); v.setContentsMargins(12, 10, 12, 10); v.setSpacing(8)
 
         h = QHBoxLayout(); h.setSpacing(8)
-        self.btn_start  = PrimaryPushButton(FIF.PLAY, " 开始", self)
+        # Label spells out the side-effect: clicking this button starts the
+        # 250 ms CHM transmission.  Operators new to the tool kept asking
+        # "where do I send CHM?" because "开始" alone wasn't obvious.
+        self.btn_start  = PrimaryPushButton(FIF.PLAY, " 开始 / 发 CHM", self)
         self.btn_pause  = PushButton(FIF.PAUSE, " 暂停", self)
         self.btn_step   = PushButton(FIF.RIGHT_ARROW, " 下一步", self)
         self.btn_skip   = PushButton(FIF.RIGHT_ARROW, " 跳过", self)
@@ -60,11 +63,14 @@ class ControlPanel(QFrame):
             self.skipClicked.emit()
 
     def set_state(self, state: ChargeState, paused: bool):
-        in_idle  = state == ChargeState.IDLE
-        in_error = state == ChargeState.ERROR
-        in_chg   = state == ChargeState.CHARGING
-        running  = state not in (ChargeState.IDLE, ChargeState.ERROR)
-        self.btn_start.setEnabled(in_idle)
+        in_handshake = state == ChargeState.HANDSHAKE
+        in_error     = state == ChargeState.ERROR
+        in_chg       = state == ChargeState.CHARGING
+        running      = state not in (ChargeState.IDLE, ChargeState.ERROR)
+        # 开始 is allowed from anything *except* HANDSHAKE itself (already running).
+        # This lets the operator restart CHM transmission from any state —
+        # including ERROR — without first clicking 复位.
+        self.btn_start.setEnabled(not in_handshake)
         self.btn_pause.setEnabled(running and not in_error)
         self.btn_pause.setText(" 继续" if paused and running else " 暂停")
         self.btn_step.setEnabled(running and paused and not in_chg)

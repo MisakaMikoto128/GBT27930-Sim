@@ -16,6 +16,7 @@
     "mock_psu_ramp_v_per_s": 200.0,
     "precharge_current_limit_a": 5.0,
     "precharge_tolerance_v": 10.0,
-    "precharge_stable_ms": 500
+    "precharge_stable_ms": 500,
+    "auto_start_on_open": true
   }
 }

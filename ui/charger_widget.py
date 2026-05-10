@@ -102,6 +102,16 @@ class ChargerWidget(QFrame):
         self._worker.stateChanged.connect(self._on_state_changed)
         self._worker.errorRaised.connect(self._on_error)
         self._worker.start()
+        # Default behaviour: as soon as CAN is up, start emitting CHM at
+        # 250 ms. Without this the operator sees only the BMS's stray frames
+        # and wonders why nothing is going out — disable in config.json
+        # (charger.auto_start_on_open = false) for raw-capture mode.
+        if self._cfg.charger.auto_start_on_open:
+            self._worker.cmd_start()
+            self._info("已开始发送 CHM",
+                       "状态机自动进入 HANDSHAKE，每 250 ms 一帧。"
+                       "如需手动控制，关闭 charger.auto_start_on_open。",
+                       level="info")
 
     def _close_can(self):
         if self._worker is not None:

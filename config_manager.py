@@ -23,6 +23,11 @@ class ChargerConfig:
     precharge_current_limit_a: float = 5.0
     precharge_tolerance_v: float = 10.0
     precharge_stable_ms: int = 500
+    # When true, opening the CAN bus also kicks the state machine into
+    # HANDSHAKE so CHM starts going out immediately. Disable for raw-wire
+    # capture mode where you want to inspect BMS traffic without injecting
+    # any frames yourself.
+    auto_start_on_open: bool = True
 
 
 @dataclass
@@ -122,6 +127,8 @@ class ConfigManager:
             precharge_current_limit_a=_cf("precharge_current_limit_a", lo=0.1),
             precharge_tolerance_v=_cf("precharge_tolerance_v", lo=0.1),
             precharge_stable_ms=_ci("precharge_stable_ms", lo=50),
+            auto_start_on_open=bool(ch_data.get("auto_start_on_open",
+                                               ch_default.auto_start_on_open)),
         )
 
         return AppConfig(

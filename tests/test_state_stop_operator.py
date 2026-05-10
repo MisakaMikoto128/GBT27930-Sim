@@ -132,6 +132,33 @@ def test_start_after_stop_reenters_handshake():
     assert any(isinstance(a, SendFrame) and a.name == "CHM" for a in actions)
 
 
+def test_start_after_error_reenters_handshake_without_explicit_reset():
+    """Operator can press 开始 from any state; ERROR no longer requires Reset."""
+    now = [0.0]
+    psu = MockPowerSupply(ramp_v_per_s=2000.0, clock=lambda: now[0])
+    sm = ChargeStateMachine(psu=psu, config=ChargerConfig(), clock=lambda: now[0])
+    sm.start()
+    now[0] = 6.0
+    sm.tick(now[0])                                  # HANDSHAKE → ERROR (timeout)
+    assert sm.state == ChargeState.ERROR
+    actions = sm.start()                             # restart directly from ERROR
+    assert sm.state == ChargeState.HANDSHAKE
+    assert any(isinstance(a, SendFrame) and a.name == "CHM" for a in actions)
+    assert psu.is_output_on() is False               # PSU stayed off across restart
+
+
+def test_start_in_handshake_is_a_noop():
+    """Don't restart the timer if already running — protects 250 ms cadence."""
+    now = [0.0]
+    psu = MockPowerSupply(ramp_v_per_s=2000.0, clock=lambda: now[0])
+    sm = ChargeStateMachine(psu=psu, config=ChargerConfig(), clock=lambda: now[0])
+    sm.start()
+    assert sm.state == ChargeState.HANDSHAKE
+    actions = sm.start()                             # second start
+    assert actions == []
+    assert sm.state == ChargeState.HANDSHAKE
+
+
 def test_bcl_voltage_and_current_clamped_to_cml():
     sm, now, psu = _drive_to_charging()
     # Default CML max voltage 750V, max current 250A

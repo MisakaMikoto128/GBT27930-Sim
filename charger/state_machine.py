@@ -145,13 +145,19 @@ class ChargeStateMachine:
         return self._pending_advance
 
     def start(self) -> List[Action]:
-        # Allow restart after a completed STOP — clear session and re-handshake.
-        if self._state == ChargeState.STOP:
+        """Begin or restart the GB/T 27930 handshake (250 ms CHM goes out).
+
+        Allowed from IDLE (initial start), STOP (recharge after a completed
+        session) and ERROR (recover without a separate Reset click). For
+        non-trivial source states the PSU is forced off and the session
+        record is cleared so the new handshake starts clean.
+        """
+        if self._state == ChargeState.HANDSHAKE:
+            return []                       # already running, no-op
+        if self._state != ChargeState.IDLE:
+            self._psu.output_off()
             self.session = SessionData()
             self._pending_advance = False
-            return self._enter(ChargeState.HANDSHAKE)
-        if self._state != ChargeState.IDLE:
-            return []
         return self._enter(ChargeState.HANDSHAKE)
 
     def tick(self, now: float) -> List[Action]:
