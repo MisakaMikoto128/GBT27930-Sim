@@ -79,6 +79,10 @@ class SessionData:
     last_bcl: Optional[BCL] = None
     last_bcs: Optional[BCS] = None
     overcurrent_strikes: int = 0
+    # BMS often sends BRO(0xAA) DURING our PRECHARGE (before we enter READY),
+    # then stops BRO entirely once it sees our CRO(0xAA). Latch it so the
+    # READY → CHARGING transition doesn't deadlock waiting for a fresh BRO.
+    bro_aa_seen: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -234,9 +238,23 @@ class ChargeStateMachine:
             # the next CML emission instead of in the middle of a frame.
             self._next_cts_at = self._clock()
             return self._maybe_advance(ChargeState.PRECHARGE)
-        if self._state == ChargeState.READY and name == "BRO":
-            if frame.ready == 0xAA:
+        # Latch BRO(0xAA) regardless of state — BMS may send it during our
+        # PRECHARGE and then stop once CRO is on the wire.
+        if name == "BRO" and frame.ready == 0xAA:
+            self.session.bro_aa_seen = True
+            if self._state == ChargeState.READY:
                 return self._maybe_advance(ChargeState.CHARGING)
+
+        # If BMS starts sending BCL while we're still in READY, the BMS has
+        # already closed its main contactor and considers us in charging
+        # phase — follow it (defensive against a missed BRO transition).
+        if self._state == ChargeState.READY and name == "BCL":
+            advance_actions = self._maybe_advance(ChargeState.CHARGING)
+            # Process the BCL itself in CHARGING by re-feeding it.
+            if self._state == ChargeState.CHARGING:
+                follow_up = self.on_frame("BCL", frame)
+                advance_actions = list(advance_actions) + list(follow_up)
+            return advance_actions
 
         if self._state == ChargeState.CHARGING and name == "BCL":
             self.session.last_bcl = frame
@@ -323,6 +341,10 @@ class ChargeStateMachine:
             # per §11.2.5 until BMS responds with BRO(0xAA).
             self._next_cro_at = self._clock()
             out.extend(self._emit_cro_now())
+            # If BMS already sent BRO(0xAA) during our PRECHARGE, advance
+            # straight to CHARGING — BMS won't repeat BRO once it sees CRO.
+            if self.session.bro_aa_seen and self._mode == Mode.AUTO:
+                out.extend(self._enter(ChargeState.CHARGING))
 
         elif new_state == ChargeState.CHARGING:
             self._next_ccs_at = self._clock()

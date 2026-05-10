@@ -82,3 +82,32 @@ def test_ready_timeout_5s_no_bro():
     actions = sm.tick(now[0])
     assert any(isinstance(a, Error) and "BRO" in a.detail for a in actions)
     assert sm.state == ChargeState.ERROR
+
+
+def test_bro_aa_during_precharge_advances_to_charging_when_ready():
+    """Real-BMS regression: BMS sends BRO(0xAA) DURING our PRECHARGE then
+    stops once it sees CRO. Without latching, READY would deadlock waiting
+    for a fresh BRO that never comes — BMS aborts after ~400 ms."""
+    sm, now, psu = _drive_to_precharge(target_v=200.0, ramp=2000.0)
+    # BMS sends BRO(0xAA) while we're still in PRECHARGE.
+    sm.on_frame("BRO", BRO(ready=0xAA))
+    assert sm.state == ChargeState.PRECHARGE       # we ignore state-wise...
+    assert sm.session.bro_aa_seen is True          # ...but we latched it
+    # Stable window elapses → READY entry observes the latch and advances
+    # straight through to CHARGING.
+    now[0] = 0.65
+    sm.tick(now[0])
+    assert sm.state == ChargeState.CHARGING
+
+
+def test_bcl_during_ready_also_advances_to_charging():
+    """Defensive: if BMS skips ahead and sends BCL while we're in READY,
+    follow it (BMS already closed its main contactor)."""
+    sm, now, psu = _drive_to_precharge(target_v=200.0, ramp=2000.0)
+    now[0] = 0.65
+    sm.tick(now[0])                                 # PRECHARGE → READY
+    assert sm.state == ChargeState.READY
+    from charger.protocol import BCL
+    sm.on_frame("BCL", BCL(voltage_demand_v=400.0, current_demand_a=80.0,
+                           charge_mode=2))
+    assert sm.state == ChargeState.CHARGING
