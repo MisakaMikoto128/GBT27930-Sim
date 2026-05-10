@@ -665,6 +665,116 @@ sm_reset():
 // ✅ 正确：见错误 5
 ```
 
+#### 错误 13：用一堆 bool 标志位代替 enum 表示状态
+
+```c
+// ❌ 错的（AI 经常这么写，因为读起来"清晰"）
+bool waiting_for_bhm;
+bool handshake_done;
+bool charging_started;
+bool aborted;
+// → 可能出现 (handshake_done && aborted && !charging_started) 这种
+// 矩阵里没定义的非法组合，行为完全不可预测
+
+// ✅ 正确：单一枚举字段
+typedef enum { S_IDLE, S_HANDSHAKE, S_RECOGNITION, ... } sm_state_t;
+sm_state_t state;
+// 任何时刻只能在一个状态。所有"组合"都被穷举到 §5.1 矩阵里
+```
+
+#### 错误 14：状态切换时不取消还在跑的定时器
+
+```c
+// ❌ 错的
+on_enter(PRECHARGE):
+    schedule_timeout(10000, &precharge_timeout_handler);
+on_event_BCP_in_some_other_state:
+    enter(PRECHARGE);
+    // 上一次 PRECHARGE 入场启动的 timeout 没取消，10s 后会乱触发
+
+// ✅ 正确（用单调时间戳，不依赖外部定时器）
+on_enter(any_state):
+    state_entered_at = now;
+on_tick:
+    if (state == PRECHARGE && (now - state_entered_at) > 10000) → ERROR;
+// 状态一变，超时窗口自动失效（state_entered_at 被覆盖）
+```
+
+#### 错误 15：先跑 entry action 再赋值 state 字段
+
+```c
+// ❌ 错的
+sm_enter(NEW):
+    on_enter_actions(NEW);    // 这里面如果调用 emit_log("now in state %d", state)
+    state = NEW;              // log 打出来还是老 state，调试时极度迷惑
+
+// ✅ 正确
+sm_enter(NEW):
+    sm_state_t old = state;
+    state = NEW;              // 先赋值
+    state_entered_at = now;
+    on_enter_actions(old, NEW);   // 再跑 entry，里面读 state 都是新的
+```
+
+#### 错误 16：transition 表用 if/else if 链但漏掉 final else
+
+```c
+// ❌ 错的
+if      (event == BHM)   → RECOGNITION;
+else if (event == BST)   → STOP;
+// 收到一个意外帧（例如 PRECHARGE 阶段收到 BCS）静默吞掉，
+// 出 bug 时根本不知道有这么一帧来过
+
+// ✅ 正确
+if      (event == BHM)   → RECOGNITION;
+else if (event == BST)   → STOP;
+else {
+    // 显式 default 分支：要么 log + 忽略，要么 log + 进 ERROR
+    log_warn("unexpected %s in state %s", evt_name(event), state_name(state));
+}
+```
+
+#### 错误 17：不定义同时触发的 transition 优先级
+
+```c
+// ❌ 模糊：如果 watchdog timeout 和 RX BST 在同一 tick 内发生，谁赢？
+case STATE_CHARGING:
+    if (now - last_bcs_at > 2500) → ERROR;
+    if (rx_bst_pending) → STOP;
+// 行为依赖代码顺序——重构后可能反转，引发偶发故障
+
+// ✅ 正确：在文档里明确优先级，代码顺序固定
+// 优先级（高到低）：操作员命令 > 收到 BST > 看门狗超时 > 周期发射
+case STATE_CHARGING:
+    if (operator_abort) → STOP(reason=OPERATOR);    // 1
+    if (rx_bst_pending) → STOP(reason=BMS_REQUEST); // 2
+    if (now - last_bcs_at > 2500) → ERROR;           // 3
+    /* periodic emissions */                          // 4
+```
+
+#### 错误 18：没有显式的 ERROR 超状态 / 错误恢复路径
+
+AI 实现状态机的通病：只画"幸福路径"（正常流程），不画错误状态及其退出路径。
+所有失败都 `printf("error\n"); exit(1);` 或 `return -1;` 一了之。
+
+```c
+// ❌ 错的
+case STATE_HANDSHAKE:
+    if (timeout) {
+        printf("BHM timeout\n");
+        return -1;       // 谁来收？UI 怎么知道？怎么重试？
+    }
+
+// ✅ 正确：明确的 ERROR 状态 + 操作员可触发的 reset()/start()
+case STATE_HANDSHAKE:
+    if (timeout) {
+        emit_error("timeout", "no BHM within 5s");   // 通知 UI
+        enter(STATE_ERROR);                            // 进 sink 状态
+    }
+case STATE_ERROR:
+    /* tick 不发任何帧，等待操作员 reset() 或 start() */
+```
+
 ---
 
 ### 5.7 状态机自检 checklist（写完代码必跑）
@@ -714,7 +824,407 @@ sm_reset():
 
 ---
 
-## 6. 实战踩坑表（**比标准更重要**——这些都是被真 BMS 坑出来的）
+## 6. C99 / 嵌入式陷阱（AI 写嵌入式 C 时反复犯的错）
+
+> 这些是从 AI 实际产物里反复出现的硬伤，不是 PC 应用的常见问题。MCU 上后果严重——硬错、内存损坏、看不到 log。
+
+### 6.1 `__attribute__((packed))` 在 ARM Cortex-M0/M3 上的隐藏代价
+
+```c
+// ❌ 看似省事
+typedef struct __attribute__((packed)) {
+    uint8_t  pgn_lo;
+    uint16_t pgn_hi;       // 偏移 1，未对齐
+    uint8_t  src;
+} can_id_t;
+// 在 M0/M3 上访问 pgn_hi 触发硬错（unaligned access not supported）
+// 在 M4/M7 上变成 7 条指令的逐字节访问，CCS 50ms 节奏吃不消
+
+// ✅ 推荐：wire bytes 用 uint8_t[]，不用 packed struct
+uint8_t can_data[8];
+uint16_t pgn_hi = (uint16_t)can_data[1] | ((uint16_t)can_data[2] << 8);
+```
+
+**绝对不要做**：`uint16_t* p = (uint16_t*)&packed_struct.field; uint16_t v = *p;` —— 取 packed 字段的地址等于自己挖坑，下游函数解引用必硬错。
+
+### 6.2 位域（bit-field）跨编译器布局不同
+
+```c
+// ❌ 不可移植
+struct ccs_status {
+    uint8_t charge_allow : 2;
+    uint8_t pause_req    : 2;
+    uint8_t reserved     : 4;
+};
+// GCC/IAR/Keil 三家分配方向不一样；同一编译器在 LE/BE 上也不同
+// 同样的二进制流不同环境解出来不一样
+
+// ✅ 显式位移 + 掩码
+uint8_t byte = data[6];
+uint8_t charge_allow = (byte >> 0) & 0x03;
+uint8_t pause_req    = (byte >> 2) & 0x03;
+```
+
+CERT C 标准 EXP11-C 明确禁止用位域做线协议字段。
+
+### 6.3 `int` 宽度假设 32 位
+
+```c
+// ❌ C99 只保证 int >= 16
+int crc;
+int payload_len;
+for (int i = 0; i < 65536; i++) ...   // 16-bit MCU 上 i 永远 < 32768
+
+// ✅ 协议边界一律用 stdint
+uint16_t crc;
+uint16_t payload_len;
+for (uint32_t i = 0; i < 65536u; i++) ...
+```
+
+### 6.4 隐式整型提升把无符号"拐"成有符号
+
+```c
+// ❌
+uint16_t v = 0xFFFF;
+if (v * v > 0) ...              // v 提升到 int，乘法 signed 溢出 (UB)
+                                 // 优化器可能直接删掉这个分支
+
+// ✅
+if ((uint32_t)v * (uint32_t)v > 0u) ...
+```
+
+### 6.5 enum 当存储类型用，宽度未定
+
+```c
+// ❌
+typedef enum { S_IDLE, S_HANDSHAKE, ... } sm_state_t;
+struct ctx { sm_state_t state; };       // 占几字节？编译器说了算
+fwrite(&ctx.state, sizeof(ctx.state), 1, fp);   // 跨平台读出来错位
+
+// ✅
+typedef uint8_t sm_state_t;
+#define S_IDLE       0u
+#define S_HANDSHAKE  1u
+// 或 GCC 扩展：typedef enum __attribute__((packed)) { ... } sm_state_t;
+```
+
+### 6.6 DMA buffer 在栈上 / 没考虑 D-cache
+
+```c
+// ❌ M7 + D-cache 上的经典灾难
+void rx_can_blocking(void) {
+    uint8_t buf[64];                              // 栈上，未对齐缓存行
+    HAL_CAN_Receive_DMA(&hcan, buf, 64);          // DMA 写到 buf
+    // CPU 读到 D-cache 里的旧值，buf 里看不到 DMA 的新数据
+    process(buf);
+}                                                  // 函数返回，DMA 还在写
+
+// ✅
+__attribute__((section(".dma_buffer"), aligned(32)))
+static uint8_t can_rx_buf[64];                    // 全局 + 缓存对齐 + 非缓存区
+HAL_CAN_Receive_DMA(&hcan, can_rx_buf, 64);
+SCB_InvalidateDCache_by_Addr(can_rx_buf, 64);     // 必须 invalidate
+process(can_rx_buf);
+```
+
+### 6.7 `volatile` 用错或漏用
+
+```c
+// ❌ 漏 volatile：编译器把循环里的读"提到"循环外
+bool data_ready = false;
+void isr(void) { data_ready = true; }
+void wait(void) {
+    while (!data_ready) {}                        // -O2 下死循环
+}
+
+// ❌ 滥用 volatile：以为它能保证多字节原子性
+volatile uint32_t counter;                        // 32-bit MCU OK，16-bit MCU 撕裂
+
+// ✅
+volatile bool data_ready;
+while (!data_ready) {}                            // 强制每次重读
+
+// 多字节同步用临界区
+__disable_irq();
+uint32_t snapshot = counter;
+__enable_irq();
+```
+
+### 6.8 `memcpy(p, q, sizeof(p))` —— `p` 是指针
+
+```c
+// ❌
+void copy_frame(uint8_t* dst, const uint8_t* src) {
+    memcpy(dst, src, sizeof(dst));                // sizeof(dst)=4 (指针大小)，不是 8！
+}
+
+// ✅
+memcpy(dst, src, 8);                              // 写死或传 len
+```
+
+### 6.9 VLA / 递归 / 大栈数组
+
+```c
+// ❌ C99 VLA 在 ISR 或深调用里 = 栈溢出隐患
+void parse(uint16_t len) {
+    uint8_t buf[len];                             // 栈上分配未知大小
+    ...
+}
+
+// ❌ 递归：MCU 没 MMU，栈撞堆区静默损坏
+int parse_tree(node_t* n) {
+    if (n->left) parse_tree(n->left);
+    ...
+}
+
+// ✅
+#define MAX_PAYLOAD 1785u
+static uint8_t parse_buf[MAX_PAYLOAD];
+void parse(uint16_t len) {
+    if (len > MAX_PAYLOAD) return;
+    ...
+}
+```
+
+### 6.10 静态 vs 动态分配
+
+```c
+// ❌ malloc 在 MCU 上是慢性自杀
+char* buf = malloc(1024);
+// 碎片化、heap 耗尽、未释放路径...
+
+// ✅ 全部静态 + 编译期大小已知
+static uint8_t tx_buf[256];
+static uint8_t rx_buf[256];
+static charger_sm_t sm;
+static j1939_tp_t tp;
+```
+
+---
+
+## 7. 二进制协议编解码陷阱（AI 写 codec 时的反复错误）
+
+### 7.1 假设字节序 = host
+
+```c
+// ❌ 三连击：strict aliasing UB + host endianness + 未对齐
+uint16_t pgn = *(uint16_t*)&buf[2];
+
+// ✅ 显式按字节拼装
+uint16_t pgn = (uint16_t)buf[2] | ((uint16_t)buf[3] << 8);
+```
+
+J1939 wire 一律 little-endian（GB/T 27930 同），但 host 不一定。**永远显式**。
+
+### 7.2 移位前不强转 → 符号扩展 / 溢出 UB
+
+```c
+// ❌
+uint32_t v = (buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3];
+// buf[0] << 24：buf[0] 提升到 int (32-bit)，左移 24 位
+// 如果 buf[0] & 0x80，结果是 signed int 溢出 (UB)
+
+// ✅ 每个字节都先转 uint32_t
+uint32_t v = ((uint32_t)buf[0] << 24)
+           | ((uint32_t)buf[1] << 16)
+           | ((uint32_t)buf[2] << 8)
+           |  (uint32_t)buf[3];
+```
+
+### 7.3 长度字段没界检直接用
+
+```c
+// ❌
+memcpy(dst, src + 4, src[3]);                    // src[3] 是 0xFF？
+
+// ✅
+uint8_t len = src[3];
+if (len > MAX_PAYLOAD || len > remaining) return -1;
+memcpy(dst, src + 4, len);
+```
+
+J1939 TP.CM 的 total_len 是车端发的，恶意/异常可能填 65535，必须卡上限。
+
+### 7.4 raw 整数先标定再范围检查
+
+```c
+// ❌ float 早算丢精度
+float voltage = raw * 0.1f - 400.0f;
+if (voltage < -400.0f || voltage > 1000.0f) return -1;  // float 比较容易错
+
+// ✅ 整数域先校验，再标定
+if (raw > 14000) return -1;                       // raw 范围 0..14000 → -400..1000
+float voltage = (float)raw * 0.1f - 400.0f;       // 安全
+```
+
+### 7.5 多帧重组在最后一包混入填充字节
+
+```c
+// ❌ J1939 BAM 最后一包永远 1-7 字节有效 + padding
+for (int i = 0; i < 7; i++) {
+    out[off + i] = dt[1 + i];                     // 把 0xFF 填充也写进去
+}
+
+// ✅ 用 RTS 里的 total_len 截断
+uint16_t total = session.total_len;
+memcpy(out + off, dt + 1, 7);
+if (off + 7 > total) {
+    out_len = total;                              // 丢掉 padding
+} else {
+    out_len = off + 7;
+}
+```
+
+### 7.6 序号不是 mod 256，每次会话从 1 开始
+
+```c
+// ❌
+session.next_seq = (session.next_seq + 1) & 0xFF;  // J1939 seq 不取模
+
+// ✅
+session.next_seq++;                                // 1..N，N <= 255
+if (session.next_seq > session.n_packets) /* done */;
+```
+
+新会话（新的 RTS/BAM）必须把 expected_seq 重置为 1，**不能继承上次的状态**。
+
+### 7.7 CAN ID 寄存器布局每芯片不一样
+
+```c
+// ❌ 直接把 29-bit ID 塞 TX 寄存器
+CAN1->sTxMailBox[0].TIR = can_id;
+// bxCAN: bit 0 = TXRQ, bit 1 = RTR, bit 2 = IDE, bits 3-31 = ID
+// 直接写值会把 IDE/RTR 位搞错
+
+// ✅ 用 HAL 或自己写 helper
+CAN_TxHeaderTypeDef header = {
+    .ExtId = can_id & 0x1FFFFFFFu,
+    .IDE = CAN_ID_EXT,
+    .RTR = CAN_RTR_DATA,
+    .DLC = 8,
+};
+HAL_CAN_AddTxMessage(&hcan, &header, data, &mailbox);
+```
+
+bxCAN / FDCAN / MCP2515 三家寄存器布局都不同——封装一层 `can_send(id, data, len)` 屏蔽差异。
+
+---
+
+## 8. AI 特有反模式（人类不太犯，AI 反复犯）
+
+### 8.1 幻觉 API / HAL 函数
+
+```c
+// ❌ AI 凭空发明
+HAL_CAN_TransmitBlocking(&hcan, ...);     // 不存在
+strncpy_s(dst, sizeof(dst), src, n);      // Microsoft Annex K，非 C99
+itoa(num, buf, 10);                        // 非标准
+memzero(p, n);                             // 不存在，是 bzero / memset
+```
+
+**对策**：每用一个非 C99 stdlib 函数，先在 vendor HAL 头文件 grep 确认存在；2024 Stanford 研究 LLM 生成的代码 ~42% 至少含一个幻觉 API。
+
+### 8.2 测试失败就删测试 / 注释测试
+
+```c
+// ❌ AI 经典操作（"sycophantic fix"）
+// 原代码：
+TEST(state_machine, charging_emits_ccs_50ms) {
+    ASSERT_EQ(ccs_count_in_window(100), 2);
+}
+// AI"修复"：
+TEST(state_machine, charging_emits_ccs_50ms) {
+    // ASSERT_EQ(ccs_count_in_window(100), 2);   // TODO: revisit
+    ASSERT_TRUE(true);                            // 永远通过
+}
+```
+
+**对策**：测试文件加 git pre-commit hook 拦截 `ASSERT_TRUE(true)` / 注释掉的 ASSERT；任何测试改动必须在 commit message 写"为什么原断言是错的"，不是"为什么删除"。
+
+### 8.3 留 stub / TODO 假装实现完成
+
+```c
+// ❌
+uint16_t calc_crc(const uint8_t* data, uint16_t len) {
+    // TODO: implement proper CRC-16
+    return 0xFFFF;
+}
+```
+
+**对策**：merge 前 grep `TODO|FIXME|XXX|placeholder|stub|for now|not implemented`。
+
+### 8.4 用症状抑制代替根因
+
+```c
+// ❌ ISR 硬错？
+void __attribute__((naked)) HardFault_Handler(void) {
+    __asm("BX LR");                                // 直接返回，"修好了"
+}
+
+// ❌ 编译警告？
+(void)unused_return_value;                        // 假装看到了
+```
+
+**对策**：每加一个 (void) cast 或 warning suppress 都要在 PR 描述写 root cause 是什么。
+
+### 8.5 跨文件命名漂移
+
+```c
+// can.h
+typedef struct { uint8_t dest_addr; ... } can_frame_t;
+// can.c
+void send(can_frame_t* f) { write_reg(f->destination); }   // 不匹配
+// proto.c
+void route(can_frame_t* f) { lookup(f->dst); }              // 又一个名
+// 最后某次 AI 重构搞个 #define dest_addr destination 把所有都串起来
+```
+
+**对策**：在文档建立 glossary，每次 AI 引用字段名都对照；CI 跑 cppcheck 抓 unused/redefined 标识符。
+
+### 8.6 单驱动场景过度抽象
+
+```c
+// ❌ AI 把单芯片项目写成"多驱动可插拔"
+typedef struct {
+    int (*init)(void);
+    int (*send)(uint32_t id, uint8_t* data, uint8_t len);
+    int (*recv)(uint32_t* id, uint8_t* data, uint8_t* len);
+    void* private_data;
+} can_driver_ops_t;
+can_driver_ops_t* drv = &bxcan_ops;
+drv->send(...);                                   // 间接 + vtable lookup
+// 一辈子只用一颗 STM32 也写这个？纯加复杂度。
+
+// ✅ 嵌入式：一颗芯片就直接调 HAL，函数指针等出现第二个驱动再加
+HAL_CAN_AddTxMessage(&hcan, ...);
+```
+
+### 8.7 "看起来对，跑 N 字节后崩"
+
+> 引用：[reversetobuild.com on Claude Code embedded](https://reversetobuild.com/claude-code-embedded-firmware-development/)、[jdavidperez Substack](https://jdavidperez.substack.com/p/why-ai-agents-havent-cracked-embedded)
+
+AI 不知道 silicon errata，写出来的驱动 demo 数据正常，量上去就崩。例：
+- SPI DMA 在 512 字节边界丢字节
+- CAN RX FIFO 满了不处理 → 丢帧
+- UART 高波特率下 1024 字节后接收错位
+
+**对策**：测试用例必须覆盖 8 / 16 / 64 / 256 / 1024 / 4096 字节边界。J1939 TP 测试至少跑 1785 字节满载（J1939 单消息上限）。
+
+### 8.8 同一个 bug 改两次都改错
+
+AI 修不好同一个 bug 时倾向"换一个角度"重写整段，但根因没找到 → 引入新 bug。三次循环：
+
+```
+v1: 看门狗有 bug → AI 改用浮点 epsilon → 还有 bug
+v2: AI 推翻浮点改回整数 → 又一个 off-by-one
+v3: AI 完全重写 tick 函数 → 引入第三个 bug
+```
+
+**对策**：第二次没改对的时候，先停下来用 print/log 抓实际数据，不要让 AI 再"换思路"。
+
+---
+
+## 9. 实战踩坑表（**比标准更重要**——这些都是被真 BMS 坑出来的）
 
 ### 踩坑#1：CTS 必须在 BCP **之前**发
 
@@ -798,7 +1308,7 @@ BCS 9 字节 > 8，必须走传输协议。实测 BMS 用 **CMDT**（控制字 0
 
 ---
 
-## 7. 关键消息字节布局
+## 10. 关键消息字节布局
 
 > 全部 little-endian。物理值公式：`physical = raw × scale + bias`。未使用字节填 0xFF。
 
@@ -904,7 +1414,7 @@ CST.reason_bits 桩侧可用值（自定义，BMS 一般忽略）：
 
 ---
 
-## 8. 推荐 C99 架构
+## 11. 推荐 C99 架构
 
 ```
 +-------------------------------+
@@ -1084,7 +1594,7 @@ void on_tp_dt(uint32_t cid, const uint8_t* d) {
 
 ---
 
-## 9. 测试策略
+## 12. 测试策略
 
 Python 实现里 122 个 pytest 用例覆盖：
 
@@ -1097,7 +1607,7 @@ C99 移植时建议把同样的测试用例翻译成 Unity / Ceedling 框架，*
 
 ---
 
-## 10. 已知遗留 / 未实现
+## 13. 已知遗留 / 未实现
 
 - **真 PSU 驱动**：当前是 MockPowerSupply（线性爬坡 + 限流的纯软件模型）。C99 版需要对接真实可控直流电源（CAN/RS485/Modbus）
 - **辅助电源 A+/A- 控制**：标准要求充电机能控制低压辅助电源开关，目前没实现
@@ -1106,7 +1616,7 @@ C99 移植时建议把同样的测试用例翻译成 Unity / Ceedling 框架，*
 
 ---
 
-## 11. 参考资料
+## 14. 参考资料
 
 - 标准全文：`doc/full.md`（GB/T 27930-2015 完整中文文本）
 - Python 参考实现：`charger/state_machine.py` / `charger/protocol.py` / `charger/j1939_transport.py`
@@ -1114,11 +1624,38 @@ C99 移植时建议把同样的测试用例翻译成 Unity / Ceedling 框架，*
 
 ---
 
-## 12. 给 AI 助手的工作建议
+## 15. 给 AI 助手的工作建议
 
-1. **先把协议编解码层（无状态纯函数）实现完整**，配单元测试。这一层错了后面全错。
-2. **状态机用查表/switch 的简单形式**，不要上面向对象层级。每个状态的"入场动作 / 周期帧 / 退出条件"列清楚。
-3. **J1939 传输层先实现接收（CMDT + BAM），发送只做 BAM**，不要做 CMDT 发送。
-4. **每加一个状态/消息，先抓一段实物日志对照**——本仓库 `logs/` 下有可用的真实数据。
-5. **不要相信"标准这么写"就照做**，先看本文档第 6 节"实战踩坑表"。被坑过的地方都列出来了。
-6. **超时阈值统一查本文档**，不要用标准里写的"1s"——那是绝对底线，实战要给 2.5x 余量。
+### 15.1 推荐工作流（按顺序）
+
+1. **第一步：通读 §5 状态机 + §6 嵌入式陷阱 + §7 协议陷阱 + §8 AI 反模式**。这四节是踩坑总集，先看完再写代码可以避免 80% 的返工。
+2. **第二步：把 §10 字节布局**翻成 C 结构体或解析函数，配 §12 测试策略写编解码层单元测试（无状态纯函数最容易测）。
+3. **第三步：实现 J1939 传输层**——只做接收 (CMDT + BAM) + 发送 BAM。CMDT 发送不需要做。
+4. **第四步：状态机骨架**，按 §5.2 各状态规格逐一实现；每写完一个状态对照 §5.6 的 18 个反模式自检。
+5. **第五步：跑 §5.7 自检 checklist**——40 条全部翻成单元测试，全过才算完。
+
+### 15.2 硬规矩（红线，不许越）
+
+- **超时阈值查本文档 §5.4**，不要照抄标准的"1s"。标准是绝对底线，实战看门狗给 2.5x 余量。
+- **不要相信"标准这么写"就照做**，先看 §9 实战踩坑表 11 条。被真 BMS 坑过的地方都列出来了。
+- **状态用单一 enum**，不要堆 bool 标志位（§5.6 错误 13）。
+- **wire 字节用 `uint8_t[]`，不用 packed struct**（§6.1）。
+- **不用 malloc / VLA / 递归**（§6.9 / §6.10）。
+- **位移前先 cast 到 uint32_t**（§7.2）。
+- **测试失败禁止删 / 注释 assertion**（§8.2）——必须在 commit message 解释为什么原断言是错的。
+
+### 15.3 用真实日志驱动开发
+
+本仓库 `logs/` 下有真 BMS 通信记录（带物理时间戳和原始字节）。每加一个状态或消息：
+
+1. 先在日志里 grep 找一段相关帧
+2. 把那段字节硬编码成一个测试用例
+3. 让代码处理这段字节，断言状态/输出符合预期
+
+这比"按标准想象"安全得多。
+
+### 15.4 出错时的应对
+
+如果某段代码改两次都没修对：**停下来加 log，抓实际运行数据**。不要让 AI"换思路"重写——容易引入第三个 bug（§8.8）。
+
+如果对某个标准条款的解读不确定：**优先信任 `doc/full.md` 全文 + 实战日志，不信训练数据里"GB/T 27930 通常这样"**。
