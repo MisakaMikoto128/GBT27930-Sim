@@ -170,6 +170,59 @@ def test_bcl_voltage_and_current_clamped_to_cml():
     assert psu._current_limit_a == 250.0
 
 
+def test_cst_emitted_every_10ms_in_stop_until_bms_opens_contactor():
+    """§11.3.9 — CST is 10 ms periodic. A single CST gets ignored by the BMS;
+    only repeated CSTs convince it to open the main contactor.
+
+    Regression: real-hardware test 2026-05-10 showed DC+/DC- still at 392 V
+    after the operator clicked 中止 because we only sent one CST and went
+    silent."""
+    sm, now, psu = _drive_to_charging()
+    sm.abort()
+    assert sm.state == ChargeState.STOP
+    # Tick across 100 ms — expect ~10 CSTs.
+    csts = 0
+    start_t = now[0]
+    while now[0] < start_t + 0.100:
+        now[0] += 0.005
+        for a in sm.tick(now[0]):
+            if isinstance(a, SendFrame) and a.name == "CST":
+                csts += 1
+    assert csts >= 9, f"expected ~10 CSTs in 100 ms, got {csts}"
+
+
+def test_csd_starts_after_first_bsd_in_stop():
+    """§11.4 — once BMS sends BSD (charge-end stats), charger replies with
+    CSD at 250 ms cadence."""
+    sm, now, psu = _drive_to_charging()
+    sm.abort()
+    # Pre-BSD: no CSD even after a long tick window.
+    now[0] += 0.5
+    pre_csd = [a for a in sm.tick(now[0])
+               if isinstance(a, SendFrame) and a.name == "CSD"]
+    assert pre_csd == []
+    # Feed one BSD — CSD should be scheduled and fire on next tick.
+    from charger.protocol import BSD
+    sm.on_frame("BSD", BSD(stop_soc=46, min_cell_voltage_v=3.28,
+                            max_cell_voltage_v=3.28,
+                            min_temp_c=22.0, max_temp_c=24.0))
+    now[0] += 0.001
+    csd = [a for a in sm.tick(now[0])
+           if isinstance(a, SendFrame) and a.name == "CSD"]
+    assert len(csd) == 1
+
+
+def test_stop_state_lingers_then_returns_to_idle():
+    """After STOP_LINGER_S (8 s) of STOP, auto-return to IDLE so operator
+    doesn't need to click Reset for a fresh session."""
+    sm, now, psu = _drive_to_charging()
+    sm.abort()
+    assert sm.state == ChargeState.STOP
+    now[0] += 8.5
+    sm.tick(now[0])
+    assert sm.state == ChargeState.IDLE
+
+
 def test_cst_reason_codes_distinguish_paths():
     from charger.state_machine import (
         STOP_REASON_BMS_REQUEST, STOP_REASON_OPERATOR,

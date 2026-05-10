@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Callable, List, Optional
 
-from charger.protocol import Frame, CHM, CRM, CTS, CML, CRO, CCS, CST, BRM, BCP, BCL, BCS
+from charger.protocol import Frame, CHM, CRM, CTS, CML, CRO, CCS, CST, CSD, BRM, BCP, BCL, BCS, BSD
 from charger.power_supply import PowerSupply
 from config_manager import ChargerConfig
 
@@ -108,6 +108,14 @@ CCS_PERIOD_S = 0.050
 CML_PERIOD_S = 0.500
 CTS_PERIOD_S = 0.500
 CRO_PERIOD_S = 0.250
+# §11.3.9 — CST every 10 ms while we're in STOP. BMS opens its main contactor
+# only after seeing repeated CSTs; a single CST gets ignored as line noise.
+CST_PERIOD_S = 0.010
+# §11.4.2 — CSD every 250 ms once we have BSD from the BMS (charge-end stats).
+CSD_PERIOD_S = 0.250
+# After this long in STOP with everything quiet, auto-return to IDLE so the
+# operator can start a fresh session without clicking Reset every time.
+STOP_LINGER_S = 8.0
 
 # Reason codes carried in CST.reason_bits when entering STOP.
 # Placeholder values pending GB/T 27930-2015 Appendix verification.
@@ -135,6 +143,11 @@ class ChargeStateMachine:
         self._next_cml_at = 0.0
         self._next_cts_at = 0.0
         self._next_cro_at = 0.0
+        self._next_cst_at = float("inf")    # CST scheduled when STOP entered
+        self._next_csd_at = float("inf")    # CSD scheduled once BSD seen
+        self._stop_reason = STOP_REASON_OPERATOR
+        self._charging_started_at = 0.0
+        self._bsd_seen = False
         # CRM recognition byte — 0x00 before BRM received, 0xAA after.
         # §11.1.4: BMS stops BRM and advances only after seeing CRM(0xAA).
         self._crm_recognized = False
@@ -216,15 +229,29 @@ class ChargeStateMachine:
             actions.extend(self._tick_periodic_cml(now))
             actions.extend(self._tick_periodic_cts(now))
             actions.extend(self._tick_charging(now))
+        elif self._state == ChargeState.STOP:
+            actions.extend(self._tick_stop(now))
         return actions
 
     def on_frame(self, name: str, frame: Frame) -> List[Action]:
         if name == "BST":
-            # Already stopped or never started — nothing to do (avoid duplicate CST).
-            if self._state in (ChargeState.IDLE, ChargeState.STOP, ChargeState.ERROR):
+            # If we're already in STOP (we initiated abort), BST means the BMS
+            # has acknowledged us — keep blasting CST so it has the confidence
+            # to open the contactor, no need to re-enter STOP.
+            if self._state == ChargeState.STOP:
+                return []
+            if self._state in (ChargeState.IDLE, ChargeState.ERROR):
                 return []
             self._psu.output_off()
             return self._enter(ChargeState.STOP, stop_reason=STOP_REASON_BMS_REQUEST)
+
+        if name == "BSD" and self._state == ChargeState.STOP:
+            # §11.4.1 — BSD arriving means BMS is into the charge-end phase, so
+            # the contactor is open. Start CSD 250 ms periodic in response.
+            if not self._bsd_seen:
+                self._bsd_seen = True
+                self._next_csd_at = self._clock()
+            return []
 
         if self._state == ChargeState.HANDSHAKE and name == "BHM":
             self.session.bms_max_voltage_v = float(frame.max_battery_voltage_v)
@@ -355,11 +382,18 @@ class ChargeStateMachine:
             self._next_ccs_at = self._clock()
             self._last_bcl_at = self._clock()
             self._last_bcs_at = self._clock()
+            self._charging_started_at = self._clock()
 
         elif new_state == ChargeState.STOP:
+            # §11.3.9 — start emitting CST every 10 ms RIGHT NOW. BMS opens its
+            # main contactor only after seeing several CSTs in a row; sending
+            # one frame and going silent leaves the contactor closed.
             self._psu.output_off()
-            cst = CST(reason_bits=stop_reason, fault_bits=0, error_bits=0)
-            out.append(SendFrame("CST", self._cfg.bms_addr, cst.to_bytes()))
+            self._stop_reason = stop_reason
+            self._next_cst_at = self._clock()
+            self._next_csd_at = float("inf")        # CSD waits for first BSD
+            self._bsd_seen = False
+            out.extend(self._emit_cst_now())
 
         elif new_state == ChargeState.ERROR:
             self._psu.output_off()
@@ -436,6 +470,42 @@ class ChargeStateMachine:
         cro = CRO(ready=0xAA)
         self._next_cro_at = self._clock() + CRO_PERIOD_S
         return [SendFrame("CRO", self._cfg.bms_addr, cro.to_bytes())]
+
+    def _emit_cst_now(self) -> List[Action]:
+        cst = CST(reason_bits=self._stop_reason, fault_bits=0, error_bits=0)
+        self._next_cst_at = self._clock() + CST_PERIOD_S
+        return [SendFrame("CST", self._cfg.bms_addr, cst.to_bytes())]
+
+    def _emit_csd_now(self) -> List[Action]:
+        # Charge time in minutes since CHARGING entry. Mock PSU has no real
+        # energy accumulator, so output_energy_kwh is left at 0.
+        elapsed_min = 0
+        if self._charging_started_at > 0:
+            elapsed_min = int((self._clock() - self._charging_started_at) // 60)
+        csd = CSD(charge_time_min=elapsed_min,
+                  output_energy_kwh=0.0,
+                  charger_sn=self._cfg.src_addr)
+        self._next_csd_at = self._clock() + CSD_PERIOD_S
+        return [SendFrame("CSD", self._cfg.bms_addr, csd.to_bytes())]
+
+    def _tick_stop(self, now: float) -> List[Action]:
+        out: List[Action] = []
+        # Keep CST flowing at 10 ms cadence — that's what convinces the BMS
+        # to actually open its main contactor (single CST gets ignored).
+        if now >= self._next_cst_at:
+            out.extend(self._emit_cst_now())
+        if now >= self._next_csd_at:
+            out.extend(self._emit_csd_now())
+        # After a quiet linger, fall back to IDLE so the operator can start a
+        # new session without manual reset.
+        if (now - self._state_entered_at) > STOP_LINGER_S:
+            out.append(StateChanged(ChargeState.STOP, ChargeState.IDLE))
+            self._state = ChargeState.IDLE
+            self._state_entered_at = now
+            self._next_cst_at = float("inf")
+            self._next_csd_at = float("inf")
+            self.session = SessionData()
+        return out
 
     def _tick_precharge(self, now: float) -> List[Action]:
         out: List[Action] = []
