@@ -266,7 +266,10 @@ class ChargeStateMachine:
             out.extend(self._emit_chm_now())
 
         elif new_state == ChargeState.RECOGNITION:
-            crm = CRM(recognition=0xAA, charger_sn_lo=0, region_code=0)
+            # §11.1.3 — recognition byte = 0xAA (success), charger_sn_lo is
+            # 必须项 (we set 1 as a benign non-zero ID), region_code is
+            # 可选项 so per §8.7 it must be all-FF when not in use.
+            crm = CRM(recognition=0xAA, charger_sn_lo=1, region_code=0xFFFFFF)
             out.append(SendFrame("CRM", self._cfg.bms_addr, crm.to_bytes()))
 
         elif new_state == ChargeState.PARAM_CONFIG:
@@ -328,10 +331,10 @@ class ChargeStateMachine:
         return []
 
     def _emit_chm_now(self) -> List[Action]:
-        # CHM payload locked to V1.0 of GB/T 27930 — captured BMS BRM also
-        # reports `01 00 00`. If the BMS instead announces V1.1 in its BRM,
-        # bump version_mid to 1 here.
-        chm = CHM(version_lo=1, version_mid=0, version_hi=0)
+        # §11.1.1 表 8 — V1.1 is fixed by the standard:
+        # byte1=0x01, byte2=0x01, byte3=0x00. The charger always advertises
+        # V1.1 regardless of what the BMS replies in BRM.
+        chm = CHM(version_lo=1, version_mid=1, version_hi=0)
         self._next_chm_at = self._clock() + CHM_PERIOD_S
         return [SendFrame("CHM", self._cfg.bms_addr, chm.to_bytes())]
 

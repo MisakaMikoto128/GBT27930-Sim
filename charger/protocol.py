@@ -166,8 +166,11 @@ def _unbcd(b: int) -> int:
 class CTS(Frame):
     """§11.2.2 charger time-sync — 7 bytes, BCD encoded.
 
-    On-wire byte order: second, minute, hour, day, month, year_lo (YY), year_hi (CC).
-    For year 2026: year_lo = 0x26 (BCD 26), year_hi = 0x20 (BCD 20).
+    Per spec table 13 example "2019-10-11 15:20:13" maps to
+    byte1=13H second, byte2=20H minute, byte3=15H hour, byte4=11H day,
+    byte5=10H month, byte6=20H year-HIGH (century), byte7=19H year-LOW.
+    NOTE: year is HIGH-half first then LOW-half on the wire — this is
+    backwards from naive intuition but is what the spec mandates.
     """
     second: int = 0
     minute: int = 0
@@ -184,7 +187,8 @@ class CTS(Frame):
         return bytes([
             _bcd(self.second), _bcd(self.minute), _bcd(self.hour),
             _bcd(self.day),    _bcd(self.month),
-            _bcd(self.year % 100), _bcd(self.year // 100),
+            _bcd(self.year // 100),    # CC (high half) — comes first per §11.2.2
+            _bcd(self.year % 100),     # YY (low half)  — comes second
         ])
 
     @classmethod
@@ -197,7 +201,7 @@ class CTS(Frame):
             hour=_unbcd(data[2]),
             day=_unbcd(data[3]),
             month=_unbcd(data[4]),
-            year=_unbcd(data[5]) + 100 * _unbcd(data[6]),
+            year=100 * _unbcd(data[5]) + _unbcd(data[6]),
         )
 
 

@@ -69,15 +69,26 @@ def test_bst_round_trip():
 
 
 def test_cts_bcd_round_trip():
-    """§11.2.2: 7-byte payload, BCD encoded; year split as YY then CC."""
-    f = CTS(second=42, minute=15, hour=9, day=10, month=5, year=2026)
+    """§11.2.2 表 13 example: '2019-10-11 15:20:13' → byte1=13H, byte2=20H,
+    byte3=15H, byte4=11H, byte5=10H, byte6=20H (CC), byte7=19H (YY).
+    Year is HIGH-half-FIRST on the wire."""
+    f = CTS(second=13, minute=20, hour=15, day=11, month=10, year=2019)
     data = f.to_bytes()
     assert len(data) == 7
-    assert data[0] == 0x42 and data[1] == 0x15 and data[2] == 0x09
-    assert data[5] == 0x26 and data[6] == 0x20    # year 2026 -> YY=26, CC=20
+    assert data[0] == 0x13 and data[1] == 0x20 and data[2] == 0x15
+    assert data[3] == 0x11 and data[4] == 0x10
+    assert data[5] == 0x20 and data[6] == 0x19    # CC=20 then YY=19
     out = CTS.from_bytes(data)
-    assert out.year == 2026 and out.month == 5 and out.day == 10
-    assert out.hour == 9 and out.minute == 15 and out.second == 42
+    assert out.year == 2019 and out.month == 10 and out.day == 11
+    assert out.hour == 15 and out.minute == 20 and out.second == 13
+
+
+def test_cts_year_2026_high_half_first():
+    """Regression: was emitting LOW half first (BCD 26 then 20), which the
+    BMS interpreted as year 2620 and silently rejected."""
+    f = CTS(second=0, minute=0, hour=0, day=1, month=1, year=2026)
+    data = f.to_bytes()
+    assert data[5] == 0x20 and data[6] == 0x26   # CC=20 then YY=26
 
 
 def test_brm_round_trip_with_evin_and_software_version():
