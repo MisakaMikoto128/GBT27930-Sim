@@ -337,9 +337,11 @@ class ChargeStateMachine:
             actual_v = self._psu.read_voltage()
             actual_i = self._psu.read_current()
             elapsed_min = int((now - self._state_entered_at) // 60)
+            # SPN3929 (§11.3.3): bits 0-1 = 00 (charging allowed), bits 2-3 = 00
+            # (no pause request); upper 6 unused bits = 1 per §8.7 ⇒ 0xFC.
             ccs = CCS(voltage_v=actual_v, current_a=actual_i,
                       charge_time_min=elapsed_min,
-                      remaining_time_min=0)
+                      charge_allow_bits=0xFC)
             out.append(SendFrame("CCS", self._cfg.bms_addr, ccs.to_bytes()))
             self._next_ccs_at = now + CCS_PERIOD_S
         # watchdogs — collect all violations, enter ERROR once.

@@ -5,11 +5,16 @@ Every concrete frame class:
   - exposes `to_bytes() -> bytes` and `from_bytes(data) -> Self`
 The registry `FRAME_CLASSES` maps name -> class for generic dispatch.
 
+Frames with non-trivial encoding (CTS uses BCD; BCS packs SPN3077 as
+12-bit voltage + 4-bit pack number; BRM is mostly opaque byte arrays)
+override `to_bytes` / `from_bytes` directly — for those classes the
+shared FieldSpec table is left empty.
+
 NOTE: do NOT add `from __future__ import annotations` to this file.
 With that import, `dataclasses.fields(cls)[i].type` returns a string
 such as `'int'` rather than the actual type object `int`, which would
-break the `df.type is int` cast in `from_bytes`.  All type annotations
-here are simple `int` / `float` — no forward references required.
+break the `df.type is int` cast in `from_bytes`. All type annotations
+here are simple `int` / `float` / `bytes` — no forward references.
 """
 
 from dataclasses import dataclass, fields as dc_fields
@@ -45,18 +50,17 @@ class Frame:
         return cls(**kwargs)
 
 
-def _frame_class(name: str, pgn: int, fields: list) -> Type[Frame]:
+def _frame_class(name: str, pgn: int, fields_list: list) -> Type[Frame]:
     """Build a dataclass that mirrors the FRAME_SPECS layout for `name`."""
     spec = FRAME_SPECS[name]
     payload_len = FRAME_LENGTHS[name]
-    # field order must match the spec for sanity
     spec_names = [f.name for f in spec]
-    field_names = [n for n, _ in fields]
+    field_names = [n for n, _ in fields_list]
     assert spec_names == field_names, (
         f"{name}: dataclass fields {field_names} do not match spec {spec_names}")
 
     cls = dataclass(type(name, (Frame,), {
-        "__annotations__": {n: t for n, t in fields},
+        "__annotations__": {n: t for n, t in fields_list},
         "name": name,
         "pgn": pgn,
         "payload_len": payload_len,
@@ -65,7 +69,7 @@ def _frame_class(name: str, pgn: int, fields: list) -> Type[Frame]:
     return cls
 
 
-# Each subclass declares its python field types. Order MUST match FRAME_SPECS.
+# ---- Simple frames built from FRAME_SPECS -----------------------------------
 
 CHM = _frame_class("CHM", PGN_CHM, [
     ("version_lo", int), ("version_mid", int), ("version_hi", int),
@@ -79,20 +83,6 @@ BHM = _frame_class("BHM", PGN_BHM, [
     ("max_battery_voltage_v", float),
 ])
 
-BRM = _frame_class("BRM", PGN_BRM, [
-    ("version_lo", int), ("version_mid", int), ("version_hi", int),
-    ("battery_type", int), ("capacity_ah", float),
-    ("nominal_total_voltage_v", float),
-    ("vin_b0", int), ("vin_b1", int), ("vin_b2", int), ("vin_b3", int),
-    ("vin_b4", int), ("vin_b5", int), ("vin_b6", int), ("vin_b7", int),
-    ("software_version", int),
-])
-
-CTS = _frame_class("CTS", PGN_CTS, [
-    ("year", int), ("month", int), ("day", int),
-    ("hour", int), ("minute", int), ("second", int),
-])
-
 CML = _frame_class("CML", PGN_CML, [
     ("max_voltage_v", float), ("min_voltage_v", float),
     ("max_current_a", float), ("min_current_a", float),
@@ -103,28 +93,22 @@ BRO = _frame_class("BRO", PGN_BRO, [("ready", int)])
 
 BCP = _frame_class("BCP", PGN_BCP, [
     ("max_cell_voltage_v", float),
-    ("max_total_voltage_v", float),
-    ("max_temperature_c", float),
     ("max_charge_current_a", float),
     ("max_energy_kwh", float),
-    ("nominal_total_voltage_v", float),
-    ("soc", int),
+    ("max_total_voltage_v", float),
+    ("max_temperature_c", float),
+    ("soc", float),                            # §11.2.1 SOC is 2 B @ 0.1 %
     ("current_battery_voltage_v", float),
 ])
 
 BCL = _frame_class("BCL", PGN_BCL, [
     ("voltage_demand_v", float), ("current_demand_a", float),
-    ("charge_mode", int), ("bms_voltage_v", float), ("soc", int),
+    ("charge_mode", int),
 ])
 
 CCS = _frame_class("CCS", PGN_CCS, [
     ("voltage_v", float), ("current_a", float),
-    ("charge_time_min", int), ("remaining_time_min", int),
-])
-
-BCS = _frame_class("BCS", PGN_BCS, [
-    ("voltage_v", float), ("current_a", float),
-    ("max_cell_voltage_v", float), ("soc", int), ("remaining_time_min", int),
+    ("charge_time_min", int), ("charge_allow_bits", int),
 ])
 
 BST = _frame_class("BST", PGN_BST, [
@@ -134,6 +118,175 @@ BST = _frame_class("BST", PGN_BST, [
 CST = _frame_class("CST", PGN_CST, [
     ("reason_bits", int), ("fault_bits", int), ("error_bits", int),
 ])
+
+
+# ---- Frames with custom encoding --------------------------------------------
+
+def _bcd(n: int) -> int:
+    """Encode an integer 0..99 as a packed BCD byte."""
+    return ((n // 10) << 4) | (n % 10)
+
+
+def _unbcd(b: int) -> int:
+    """Decode a packed BCD byte to its integer value."""
+    return ((b >> 4) * 10) + (b & 0x0F)
+
+
+@dataclass
+class CTS(Frame):
+    """§11.2.2 charger time-sync — 7 bytes, BCD encoded.
+
+    On-wire byte order: second, minute, hour, day, month, year_lo (YY), year_hi (CC).
+    For year 2026: year_lo = 0x26 (BCD 26), year_hi = 0x20 (BCD 20).
+    """
+    second: int = 0
+    minute: int = 0
+    hour: int = 0
+    day: int = 1
+    month: int = 1
+    year: int = 2026
+    name: ClassVar[str] = "CTS"
+    pgn: ClassVar[int] = PGN_CTS
+    payload_len: ClassVar[int] = 7
+    spec: ClassVar[List[FieldSpec]] = []
+
+    def to_bytes(self) -> bytes:
+        return bytes([
+            _bcd(self.second), _bcd(self.minute), _bcd(self.hour),
+            _bcd(self.day),    _bcd(self.month),
+            _bcd(self.year % 100), _bcd(self.year // 100),
+        ])
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> "CTS":
+        if len(data) < cls.payload_len:
+            raise ValueError(f"CTS needs {cls.payload_len} bytes; have {len(data)}")
+        return cls(
+            second=_unbcd(data[0]),
+            minute=_unbcd(data[1]),
+            hour=_unbcd(data[2]),
+            day=_unbcd(data[3]),
+            month=_unbcd(data[4]),
+            year=_unbcd(data[5]) + 100 * _unbcd(data[6]),
+        )
+
+
+@dataclass
+class BCS(Frame):
+    """§11.3.2 BMS charge status — 9 bytes (multi-frame, requires TP.BAM).
+
+    Bytes 4..5 (SPN3077) pack the maximum-cell-voltage reading:
+      bits  0..11 = max cell voltage @ 0.01 V resolution
+      bits 12..15 = pack/group number of that cell (0..15)
+    Per §8.7 unused bits are 1 ⇒ default group is 0xF.
+    """
+    voltage_v: float = 0.0
+    current_a: float = 0.0
+    max_cell_voltage_v: float = 0.0
+    max_cell_pack_no: int = 0xF
+    soc: int = 0
+    remaining_time_min: int = 0
+    name: ClassVar[str] = "BCS"
+    pgn: ClassVar[int] = PGN_BCS
+    payload_len: ClassVar[int] = 9
+    spec: ClassVar[List[FieldSpec]] = []
+
+    def to_bytes(self) -> bytes:
+        v_raw = int(round(self.voltage_v / 0.1))
+        i_raw = int(round((self.current_a + 400.0) / 0.1))
+        cell_raw = int(round(self.max_cell_voltage_v / 0.01)) & 0xFFF
+        packed = ((self.max_cell_pack_no & 0xF) << 12) | cell_raw
+        return (
+            v_raw.to_bytes(2, "little") +
+            i_raw.to_bytes(2, "little") +
+            packed.to_bytes(2, "little") +
+            bytes([self.soc & 0xFF]) +
+            self.remaining_time_min.to_bytes(2, "little")
+        )
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> "BCS":
+        if len(data) < cls.payload_len:
+            raise ValueError(f"BCS needs {cls.payload_len} bytes; have {len(data)}")
+        packed = int.from_bytes(data[4:6], "little")
+        return cls(
+            voltage_v=int.from_bytes(data[0:2], "little") * 0.1,
+            current_a=int.from_bytes(data[2:4], "little") * 0.1 - 400.0,
+            max_cell_voltage_v=(packed & 0xFFF) * 0.01,
+            max_cell_pack_no=(packed >> 12) & 0xF,
+            soc=data[6],
+            remaining_time_min=int.from_bytes(data[7:9], "little"),
+        )
+
+
+@dataclass
+class BRM(Frame):
+    """§11.1.4 BMS recognition — 49 bytes (multi-frame).
+
+    Most fields after byte 7 are optional; per §8.7 absent fields are 0xFF.
+    Byte arrays (manufacturer / serial / EVIN / software_version) are exposed
+    as fixed-length `bytes` so the caller can stuff ASCII or 0xFF padding.
+    """
+    version_lo: int = 1
+    version_mid: int = 1
+    version_hi: int = 0
+    battery_type: int = 0xFF
+    capacity_ah: float = 0.0
+    nominal_total_voltage_v: float = 0.0
+    manufacturer: bytes = b"\xFF" * 4
+    battery_pack_sn: bytes = b"\xFF" * 4
+    prod_year: int = 0xFF                              # SPN2571, bias = year 1985
+    prod_month: int = 0xFF
+    prod_day: int = 0xFF
+    charge_count: bytes = b"\xFF" * 3
+    ownership_flag: int = 0xFF
+    reserved: int = 0xFF
+    evin: bytes = b"\xFF" * 17                         # SPN2575
+    software_version: bytes = b"\xFF" * 8              # SPN2576
+    name: ClassVar[str] = "BRM"
+    pgn: ClassVar[int] = PGN_BRM
+    payload_len: ClassVar[int] = 49
+    spec: ClassVar[List[FieldSpec]] = []
+
+    def to_bytes(self) -> bytes:
+        cap_raw = int(round(self.capacity_ah / 0.1))
+        nom_raw = int(round(self.nominal_total_voltage_v / 0.1))
+        return (
+            bytes([self.version_lo & 0xFF,
+                   self.version_mid & 0xFF,
+                   self.version_hi & 0xFF,
+                   self.battery_type & 0xFF]) +
+            cap_raw.to_bytes(2, "little") +
+            nom_raw.to_bytes(2, "little") +
+            self.manufacturer.ljust(4, b"\xFF")[:4] +
+            self.battery_pack_sn.ljust(4, b"\xFF")[:4] +
+            bytes([self.prod_year & 0xFF,
+                   self.prod_month & 0xFF,
+                   self.prod_day & 0xFF]) +
+            self.charge_count.ljust(3, b"\xFF")[:3] +
+            bytes([self.ownership_flag & 0xFF,
+                   self.reserved & 0xFF]) +
+            self.evin.ljust(17, b"\xFF")[:17] +
+            self.software_version.ljust(8, b"\xFF")[:8]
+        )
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> "BRM":
+        if len(data) < cls.payload_len:
+            raise ValueError(f"BRM needs {cls.payload_len} bytes; have {len(data)}")
+        return cls(
+            version_lo=data[0], version_mid=data[1], version_hi=data[2],
+            battery_type=data[3],
+            capacity_ah=int.from_bytes(data[4:6], "little") * 0.1,
+            nominal_total_voltage_v=int.from_bytes(data[6:8], "little") * 0.1,
+            manufacturer=bytes(data[8:12]),
+            battery_pack_sn=bytes(data[12:16]),
+            prod_year=data[16], prod_month=data[17], prod_day=data[18],
+            charge_count=bytes(data[19:22]),
+            ownership_flag=data[22], reserved=data[23],
+            evin=bytes(data[24:41]),
+            software_version=bytes(data[41:49]),
+        )
 
 
 FRAME_CLASSES: Dict[str, Type[Frame]] = {

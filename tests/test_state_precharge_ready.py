@@ -12,15 +12,13 @@ def _drive_to_precharge(target_v: float = 612.0, ramp: float = 1000.0):
     sm = ChargeStateMachine(psu=psu, config=ChargerConfig(), clock=lambda: now[0])
     sm.start()
     sm.on_frame("BHM", BHM(max_battery_voltage_v=750.0))
-    sm.on_frame("BRM", BRM(
-        version_lo=1, version_mid=0, version_hi=0, battery_type=2,
-        capacity_ah=100.0, nominal_total_voltage_v=614.0,
-        vin_b0=0,vin_b1=0,vin_b2=0,vin_b3=0,vin_b4=0,vin_b5=0,vin_b6=0,vin_b7=0,
-        software_version=1))
-    sm.on_frame("BCP", BCP(
-        max_cell_voltage_v=4.2, max_total_voltage_v=720.0,
-        max_temperature_c=55.0, max_charge_current_a=100.0, max_energy_kwh=80.0,
-        nominal_total_voltage_v=614.0, soc=32, current_battery_voltage_v=target_v))
+    sm.on_frame("BRM", BRM(version_lo=1, version_mid=1, version_hi=0,
+                            battery_type=2, capacity_ah=100.0,
+                            nominal_total_voltage_v=614.0))
+    sm.on_frame("BCP", BCP(max_cell_voltage_v=4.2, max_charge_current_a=100.0,
+                            max_energy_kwh=80.0, max_total_voltage_v=720.0,
+                            max_temperature_c=55.0, soc=32.0,
+                            current_battery_voltage_v=target_v))
     return sm, now, psu
 
 

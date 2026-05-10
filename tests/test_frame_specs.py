@@ -36,13 +36,27 @@ def test_no_field_overlap_within_frame():
                 used.add(b)
 
 
-def test_single_frame_payloads_eight_bytes():
+def test_single_frame_payloads_at_or_under_eight_bytes():
+    """Frames ≤8 bytes ride a single CAN frame; >8 must use TP.BAM."""
     single_frame = {"CHM", "CRM", "BHM", "CTS", "CML",
-                    "CRO", "BRO", "BCL", "CCS", "BCS", "BST", "CST"}
+                    "CRO", "BRO", "BCL", "CCS", "BST", "CST"}
     for name in single_frame:
-        assert FRAME_LENGTHS[name] == 8, f"{name} is single-frame, expected 8"
+        assert FRAME_LENGTHS[name] <= 8, f"{name} expected ≤8, got {FRAME_LENGTHS[name]}"
 
 
 def test_multi_frame_payloads_over_eight():
-    assert FRAME_LENGTHS["BRM"] > 8
-    assert FRAME_LENGTHS["BCP"] > 8
+    # BRM (49), BCP (13), BCS (9) all exceed a single CAN frame.
+    for name in ("BRM", "BCP", "BCS"):
+        assert FRAME_LENGTHS[name] > 8, f"{name} expected >8, got {FRAME_LENGTHS[name]}"
+
+
+def test_concrete_frame_lengths_match_standard():
+    """Spot-check exact byte counts against GB/T 27930-2015 §11.x tables."""
+    expected = {
+        "CHM": 3, "CRM": 8, "BHM": 2, "BRM": 49, "CTS": 7, "CML": 8,
+        "CRO": 1, "BRO": 1, "BCP": 13, "BCL": 5, "BCS": 9, "CCS": 7,
+        "BST": 4, "CST": 4,
+    }
+    for name, length in expected.items():
+        assert FRAME_LENGTHS[name] == length, \
+            f"{name} expected {length}, got {FRAME_LENGTHS[name]}"
