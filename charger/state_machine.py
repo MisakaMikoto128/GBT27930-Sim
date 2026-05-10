@@ -94,10 +94,11 @@ TIMEOUT_CHARGING_BCL_S = 1.0
 TIMEOUT_CHARGING_BCS_S = 1.0
 
 CHM_PERIOD_S = 0.250
+CRM_PERIOD_S = 0.250     # §11.1.3 — CRM every 250 ms once handshake done
 CCS_PERIOD_S = 0.050
-CML_PERIOD_S = 0.500     # §11.2.3 — CML "may also be sent periodically"
-CTS_PERIOD_S = 0.500     # §11.2.2 — CTS sent after BCP, every 500 ms
-CRO_PERIOD_S = 0.250     # §11.2.5 — CRO every 250 ms once ready
+CML_PERIOD_S = 0.500
+CTS_PERIOD_S = 0.500
+CRO_PERIOD_S = 0.250
 
 # Reason codes carried in CST.reason_bits when entering STOP.
 # Placeholder values pending GB/T 27930-2015 Appendix verification.
@@ -120,10 +121,14 @@ class ChargeStateMachine:
 
         # periodic-frame schedulers (next-due time)
         self._next_chm_at = 0.0
+        self._next_crm_at = float("inf")    # CRM scheduled when CHM stops
         self._next_ccs_at = 0.0
-        self._next_cml_at = 0.0       # CML repeated every 500 ms once we know BHM
-        self._next_cts_at = 0.0       # CTS starts ticking after BCP arrives
-        self._next_cro_at = 0.0       # CRO starts after PRECHARGE stable
+        self._next_cml_at = 0.0
+        self._next_cts_at = 0.0
+        self._next_cro_at = 0.0
+        # CRM recognition byte — 0x00 before BRM received, 0xAA after.
+        # §11.1.4: BMS stops BRM and advances only after seeing CRM(0xAA).
+        self._crm_recognized = False
 
         # last-seen times for charging-phase watchdogs
         self._last_bcl_at = 0.0
@@ -172,24 +177,25 @@ class ChargeStateMachine:
         if self._state == ChargeState.HANDSHAKE:
             actions.extend(self._tick_handshake(now))
         elif self._state == ChargeState.RECOGNITION:
-            actions.extend(self._tick_periodic_chm(now))
+            # §11.1.3 — CHM has stopped; CRM goes out every 250 ms.
+            actions.extend(self._tick_periodic_crm(now))
             if (now - self._state_entered_at) > TIMEOUT_RECOGNITION_S:
                 actions.append(Error("timeout", "no BRM within 5s"))
                 actions.extend(self._enter(ChargeState.ERROR))
         elif self._state == ChargeState.PARAM_CONFIG:
-            actions.extend(self._tick_periodic_chm(now))
+            actions.extend(self._tick_periodic_crm(now))
             actions.extend(self._tick_periodic_cml(now))
             actions.extend(self._tick_periodic_cts(now))
             if (now - self._state_entered_at) > TIMEOUT_PARAM_CONFIG_S:
                 actions.append(Error("timeout", "no BCP within 5s"))
                 actions.extend(self._enter(ChargeState.ERROR))
         elif self._state == ChargeState.PRECHARGE:
-            actions.extend(self._tick_periodic_chm(now))
+            actions.extend(self._tick_periodic_crm(now))
             actions.extend(self._tick_periodic_cml(now))
             actions.extend(self._tick_periodic_cts(now))
             actions.extend(self._tick_precharge(now))
         elif self._state == ChargeState.READY:
-            actions.extend(self._tick_periodic_chm(now))
+            actions.extend(self._tick_periodic_crm(now))
             actions.extend(self._tick_periodic_cml(now))
             actions.extend(self._tick_periodic_cts(now))
             actions.extend(self._tick_periodic_cro(now))
@@ -197,7 +203,7 @@ class ChargeStateMachine:
                 actions.append(Error("timeout", "no BRO within 5s"))
                 actions.extend(self._enter(ChargeState.ERROR))
         elif self._state == ChargeState.CHARGING:
-            actions.extend(self._tick_periodic_chm(now))
+            actions.extend(self._tick_periodic_crm(now))
             actions.extend(self._tick_periodic_cml(now))
             actions.extend(self._tick_periodic_cts(now))
             actions.extend(self._tick_charging(now))
@@ -216,6 +222,10 @@ class ChargeStateMachine:
             return self._maybe_advance(ChargeState.RECOGNITION)
         if self._state == ChargeState.RECOGNITION and name == "BRM":
             self.session.brm = frame
+            # §11.1.3 / §11.1.4 — flip recognition byte to 0xAA so the BMS
+            # knows we've completed identification and stops sending BRM.
+            self._crm_recognized = True
+            self._next_crm_at = self._clock()    # send 0xAA-CRM next tick
             return self._maybe_advance(ChargeState.PARAM_CONFIG)
         if self._state == ChargeState.PARAM_CONFIG and name == "BCP":
             self.session.bcp = frame
@@ -266,11 +276,15 @@ class ChargeStateMachine:
             out.extend(self._emit_chm_now())
 
         elif new_state == ChargeState.RECOGNITION:
-            # §11.1.3 — recognition byte = 0xAA (success), charger_sn_lo is
-            # 必须项 (we set 1 as a benign non-zero ID), region_code is
-            # 可选项 so per §8.7 it must be all-FF when not in use.
-            crm = CRM(recognition=0xAA, charger_sn_lo=1, region_code=0xFFFFFF)
-            out.append(SendFrame("CRM", self._cfg.bms_addr, crm.to_bytes()))
+            # §11.1.3 — STOP CHM (the standard explicitly says CHM ends when
+            # CRM begins) and START CRM at 250 ms periodic. Initial value is
+            # 0x00 ("not yet recognised"); switches to 0xAA when BRM arrives
+            # via on_frame.  §11.1.4: BMS will only stop BRM and advance to
+            # parameter config after seeing CRM(0xAA).
+            self._next_chm_at = float("inf")
+            self._crm_recognized = False
+            self._next_crm_at = self._clock()
+            out.extend(self._emit_crm_now())
 
         elif new_state == ChargeState.PARAM_CONFIG:
             # Send CML immediately and start the 500 ms periodic emission.
@@ -337,6 +351,22 @@ class ChargeStateMachine:
         chm = CHM(version_lo=1, version_mid=1, version_hi=0)
         self._next_chm_at = self._clock() + CHM_PERIOD_S
         return [SendFrame("CHM", self._cfg.bms_addr, chm.to_bytes())]
+
+    def _tick_periodic_crm(self, now: float) -> List[Action]:
+        if now >= self._next_crm_at:
+            return self._emit_crm_now()
+        return []
+
+    def _emit_crm_now(self) -> List[Action]:
+        # §11.1.3 — recognition byte:
+        #   0x00 before BMS recognition complete (i.e. before BRM received)
+        #   0xAA after BRM received (tells BMS to stop BRM, send BCP).
+        # charger_sn_lo is 必须项; region_code is 可选项 → all-FF per §8.7.
+        recognition_byte = 0xAA if self._crm_recognized else 0x00
+        crm = CRM(recognition=recognition_byte,
+                  charger_sn_lo=1, region_code=0xFFFFFF)
+        self._next_crm_at = self._clock() + CRM_PERIOD_S
+        return [SendFrame("CRM", self._cfg.bms_addr, crm.to_bytes())]
 
     def _tick_periodic_cml(self, now: float) -> List[Action]:
         if now >= self._next_cml_at:

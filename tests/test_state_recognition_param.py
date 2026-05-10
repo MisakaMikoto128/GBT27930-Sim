@@ -29,13 +29,55 @@ def _names(actions):
     return [a.name for a in actions if isinstance(a, SendFrame)]
 
 
-def test_entering_recognition_emits_crm_with_aa_recognition_byte():
+def test_entering_recognition_emits_crm_with_00_byte():
+    """§11.1.3 — first CRM after BHM carries SPN2560=0x00 ('not yet
+    recognised'). The byte switches to 0xAA only after BRM arrives."""
     sm, _ = _new_sm()
     sm.start()
     actions = sm.on_frame("BHM", BHM(max_battery_voltage_v=750.0))
     sends = [a for a in actions if isinstance(a, SendFrame) and a.name == "CRM"]
     assert len(sends) == 1
-    assert sends[0].payload[0] == 0xAA   # 辨识成功
+    assert sends[0].payload[0] == 0x00
+
+
+def test_crm_byte_switches_to_aa_after_brm_received():
+    sm, now = _new_sm()
+    sm.start()
+    sm.on_frame("BHM", BHM(max_battery_voltage_v=750.0))   # CRM(0x00)
+    actions = sm.on_frame("BRM", _brm())                    # should flip to 0xAA
+    # The BRM-receipt path doesn't itself emit CRM; the next tick does.
+    now[0] = 0.001
+    sends = [a for a in sm.tick(now[0])
+             if isinstance(a, SendFrame) and a.name == "CRM"]
+    assert len(sends) == 1
+    assert sends[0].payload[0] == 0xAA
+
+
+def test_chm_stops_after_handshake_per_spec_11_1_3():
+    """§11.1.3 — CHM must stop once self-test passes (we model that as
+    'BHM received' which triggers RECOGNITION entry)."""
+    sm, now = _new_sm()
+    sm.start()                                              # CHM emitted
+    sm.on_frame("BHM", BHM(max_battery_voltage_v=750.0))    # enter RECOGNITION
+    # Tick across 250 ms — CHM must NOT fire again, only CRM should.
+    now[0] = 0.300
+    sends = [a.name for a in sm.tick(now[0]) if isinstance(a, SendFrame)]
+    assert "CHM" not in sends
+    assert "CRM" in sends
+
+
+def test_crm_emitted_periodically_at_250ms_after_handshake():
+    sm, now = _new_sm()
+    sm.start()
+    sm.on_frame("BHM", BHM(max_battery_voltage_v=750.0))    # initial CRM at t≈0
+    now[0] = 0.249
+    crm_pre = [a for a in sm.tick(now[0])
+               if isinstance(a, SendFrame) and a.name == "CRM"]
+    assert crm_pre == []
+    now[0] = 0.251
+    crm_post = [a for a in sm.tick(now[0])
+                if isinstance(a, SendFrame) and a.name == "CRM"]
+    assert len(crm_post) == 1
 
 
 def test_recognition_timeout_5s_no_brm():
